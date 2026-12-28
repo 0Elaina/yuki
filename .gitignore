@@ -1,0 +1,10 @@
+# 协作规范（本地私有）
+AGENTS.md
+
+# 操作系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
