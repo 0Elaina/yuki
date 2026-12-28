@@ -16,8 +16,8 @@ from yuki.core.security import (
     create_access_token,
     create_refresh_token,
     decode_refresh_token,
-    hash_password,
-    verify_password,
+    hash_password_async,
+    verify_password_async,
 )
 from yuki.modules.auth.config import AuthSettings
 from yuki.modules.auth.constants import AuthApiCode
@@ -41,6 +41,7 @@ from yuki.modules.users.models import UserAccount
 from yuki.modules.users.repository import (
     create_user_account,
     get_user_by_id,
+    get_user_by_id_for_update,
     get_user_by_username,
 )
 from yuki.modules.users.schemas import UserProfileResponse
@@ -131,6 +132,10 @@ async def register_account(
     if existing is not None:
         raise BusinessException(AuthApiCode.AUTH_USERNAME_TAKEN)
 
+    # 先结束只读查询事务并在工作线程执行 Argon2, 避免耗时计算占用事务与事件循环
+    await session.rollback()
+    password_hash = await hash_password_async(payload.password)
+
     display_name = payload.display_name or payload.username
     try:
         account = await create_user_account(
@@ -138,7 +143,7 @@ async def register_account(
             username=payload.username,
             display_name=display_name,
             email=str(payload.email) if payload.email is not None else None,
-            password_hash=hash_password(payload.password),
+            password_hash=password_hash,
             account_type=AccountType.USER,
             role=Role.USER,
             status=UserStatus.ACTIVE,
@@ -167,21 +172,27 @@ async def login_with_password(
     ip_address: str | None,
     user_agent: str | None,
 ) -> AuthIssueResult:
-    """校验用户名与密码并创建新会话(先验密再判禁用, 防止账号枚举)"""
+    """校验用户名与密码并创建新会话(锁外验密, 短事务行锁复检哈希与状态防与改密竞争)"""
     account = await get_user_by_username(session, payload.username)
-    if (
-        account is None
-        or account.password_hash is None
-        or not verify_password(payload.password, account.password_hash)
-    ):
+    if account is None or account.password_hash is None:
         raise BusinessException(AuthApiCode.AUTH_INVALID_CREDENTIALS)
 
-    if account.status != UserStatus.ACTIVE.value:
+    account_id = account.id
+    snapshot_hash = account.password_hash
+    await session.rollback()
+
+    if not await verify_password_async(payload.password, snapshot_hash):
+        raise BusinessException(AuthApiCode.AUTH_INVALID_CREDENTIALS)
+
+    locked = await get_user_by_id_for_update(session, account_id)
+    if locked is None or locked.password_hash != snapshot_hash:
+        raise BusinessException(AuthApiCode.AUTH_INVALID_CREDENTIALS)
+    if locked.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
 
     result = await _issue_new_session(
         session,
-        account=account,
+        account=locked,
         transport=payload.token_transport,
         settings=settings,
         ip_address=ip_address,
@@ -326,25 +337,36 @@ async def change_password(
     current_session_id: UUID,
     payload: ChangePasswordRequest,
 ) -> None:
-    """修改密码(或纯 OAuth 账号首次补设密码), 成功后撤销其他设备会话"""
+    """修改密码或首次设密(锁外计算 Argon2, 短事务行锁核对原哈希后更新并撤其他会话)"""
     account = await get_user_by_id(session, user_id)
     if account is None:
         raise BusinessException(UserApiCode.USER_NOT_FOUND)
 
-    if account.password_hash is not None:
-        if payload.current_password is None or not verify_password(
-            payload.current_password, account.password_hash
+    snapshot_hash = account.password_hash
+    await session.rollback()
+
+    if snapshot_hash is not None:
+        if payload.current_password is None or not await verify_password_async(
+            payload.current_password, snapshot_hash
         ):
             raise BusinessException(AuthApiCode.AUTH_CURRENT_PASSWORD_INVALID)
         if payload.new_password == payload.current_password:
             raise BusinessException(AuthApiCode.AUTH_PASSWORD_UNCHANGED)
 
+    new_hash = await hash_password_async(payload.new_password)
+
+    locked = await get_user_by_id_for_update(session, user_id)
+    if locked is None:
+        raise BusinessException(UserApiCode.USER_NOT_FOUND)
+    if locked.password_hash != snapshot_hash:
+        raise BusinessException(AuthApiCode.AUTH_CURRENT_PASSWORD_INVALID)
+
     now = datetime.now(UTC)
-    account.password_hash = hash_password(payload.new_password)
-    account.updated_at = now
+    locked.password_hash = new_hash
+    locked.updated_at = now
     await revoke_other_sessions(
         session,
-        user_id=account.id,
+        user_id=locked.id,
         keep_session_id=current_session_id,
         now=now,
     )

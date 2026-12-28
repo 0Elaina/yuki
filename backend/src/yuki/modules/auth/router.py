@@ -7,7 +7,7 @@ from yuki.common.auth import CurrentPrincipal, get_app_settings
 from yuki.common.response import ApiResponse
 from yuki.core.config import Settings
 from yuki.core.database import DbSession
-from yuki.core.rate_limit import default_client_ip, rate_limit
+from yuki.core.rate_limit import default_client_ip, enforce_rate_limit, rate_limit
 from yuki.core.security import AuthTransport
 from yuki.modules.auth import service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
@@ -171,7 +171,26 @@ async def delete_session(
     return ApiResponse.success()
 
 
-@router.post("/password", summary="修改当前账号密码")
+async def _password_change_rate_limit(
+    request: Request,
+    principal: CurrentPrincipal,
+    auth_settings: Annotated[AuthSettings, Depends(get_auth_settings)],
+) -> None:
+    """按认证主体 user_id 限制改密尝试频率(防暴力尝试当前密码)"""
+    await enforce_rate_limit(
+        request,
+        rule=auth_settings.auth_password_rate_limit,
+        scope="auth.password",
+        identifier=str(principal.user_id),
+        fail_open=False,
+    )
+
+
+@router.post(
+    "/password",
+    summary="修改当前账号密码",
+    dependencies=[Depends(_password_change_rate_limit)],
+)
 async def update_password(
     payload: ChangePasswordRequest,
     principal: CurrentPrincipal,

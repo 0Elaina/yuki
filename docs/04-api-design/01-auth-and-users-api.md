@@ -297,6 +297,8 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 | 401 | `UNAUTHORIZED` |
 | 404 | `USER_NOT_FOUND` |
 | 422 | `VALIDATION_ERROR` |
+| 429 | `TOO_MANY_REQUESTS` |
+| 503 | `SERVICE_UNAVAILABLE` |
 
 ## GET /api/v1/users/me
 

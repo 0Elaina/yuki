@@ -14,6 +14,7 @@ class AuthSettings(BaseSettings):
     auth_login_rate_limit: str = "10/minute"
     auth_register_rate_limit: str = "5/minute"
     auth_refresh_rate_limit: str = "30/minute"
+    auth_password_rate_limit: str = "10/minute"
 
 
 @lru_cache(maxsize=1)
