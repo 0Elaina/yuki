@@ -25,9 +25,9 @@
 ### 登录与注册方式
 
 - **用户名密码注册与登录**：
-  - 用户名全局唯一，密码经 Argon2 哈希存储
-  - 暂不接入邮件服务，邮箱为可选字段且不执行邮件验证与自助邮件找回密码
-  - 忘记密码场景由管理员在后台协助重置
+  - 用户名（3-32 位）与密码（8-128 位）均仅允许英文字母、数字与常见半角可见符号（不含空白与非 ASCII）；用户名保留展示大小写但按 `LOWER(username)` 全局唯一，密码经 Argon2 哈希存储
+  - 注册成功后直接创建会话并返回令牌；暂不接入邮件服务，邮箱为可选字段、不设唯一约束、不用于登录，也不执行邮件验证与自助邮件找回密码
+  - 忘记密码场景由管理员在后台协助重置；首位 `admin` 账号通过命令行 `python -m yuki.cli create-admin` 幂等初始化，不暴露公网引导接口
 - **Google / GitHub OAuth**：
   - 后端托管 OAuth2 Authorization Code + PKCE 流程
   - 严格按 `(provider, provider_user_id)` 精确匹配本地 `user_identities` 记录，不按未验证邮箱自动合并已有账号
@@ -40,7 +40,7 @@
 
 - **Access Token**：纯无状态短效 JWT，包含 `sub`（`user_id`，UUIDv7）、`account_type`、`role`、`sid`（`session_id`）、`jti` 与签发/过期时间声明
 - **Refresh Token**：长效 JWT，每次登录在 `auth_sessions` 创建独立会话记录，仅存储当前有效刷新令牌的 `jti` 及客户端元数据（设备/端类型、IP、过期时间、撤销状态），不存令牌原文
-- **轮换与撤销**：刷新接口校验签名与 `auth_sessions.refresh_jti` 一致后签发新令牌对并更新 `jti`；用户修改密码、主动登出、踢除设备或被管理员禁用时，立即撤销对应或全部会话记录
+- **轮换与撤销**：刷新接口校验签名、复检账号状态并在行锁下比对 `auth_sessions.refresh_jti` 一致后签发新令牌对并更新 `jti`；若检测到已淘汰的旧 `jti` 被重放，立即撤销该条会话并返回 401；用户修改密码时保留当前会话并撤销其他设备会话，主动登出、踢除设备或被管理员禁用时立即撤销对应或全部会话记录
 - **多端兼容**：全端业务接口统一走 `Authorization: Bearer`；单套登录/刷新/换票路由通过请求体显式传入 `token_transport`（`cookie` / `body`）兼容 Web（仅 Refresh 走 `HttpOnly` Cookie，Access 存前端内存）与 Flutter（Android / Linux / Windows，双 Token 走 JSON Body 与本地安全存储），响应体回显 `token_transport` 字段；OAuth 回调统一通过短效一次性授权码换取令牌
 
 ## 3. 开发者效率工具

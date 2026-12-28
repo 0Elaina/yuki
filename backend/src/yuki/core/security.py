@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import jwt
+from anyio import to_thread
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from jwt import InvalidTokenError as PyJWTError
@@ -199,6 +200,16 @@ def hash_password(plain_password: str) -> str:
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """校验明文密码与 Argon2 哈希"""
     return _password_hasher.verify(plain_password, hashed_password)
+
+
+async def hash_password_async(plain_password: str) -> str:
+    """在工作线程中执行 Argon2 哈希, 避免阻塞事件循环"""
+    return await to_thread.run_sync(hash_password, plain_password)
+
+
+async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+    """在工作线程中执行 Argon2 验密, 避免阻塞事件循环"""
+    return await to_thread.run_sync(verify_password, plain_password, hashed_password)
 
 
 def _load_aes_gcm(key_b64: str) -> AESGCM:

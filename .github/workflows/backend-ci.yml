@@ -24,12 +24,28 @@ jobs:
   check:
     name: Lint, Type Check & Test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: yuki_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: backend
     env:
       APP_ENV: testing
       LOG_TO_FILE: "false"
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/yuki_test
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/yuki_test
 
     steps:
       - name: Checkout repository
@@ -46,13 +62,19 @@ jobs:
         run: uv sync --locked
 
       - name: Ruff lint
-        run: uv run ruff check src tests alembic/env.py
+        run: uv run ruff check src tests alembic
 
       - name: Ruff format check
-        run: uv run ruff format --check src tests alembic/env.py
+        run: uv run ruff format --check src tests alembic
 
       - name: Type check (basedpyright)
         run: uv run basedpyright
+
+      - name: Verify database migrations
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
 
       - name: Run tests
         run: uv run pytest -v

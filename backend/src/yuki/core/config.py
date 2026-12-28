@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     database_max_overflow: int = Field(default=20, ge=0)
 
     # Redis 缓存与限流
-    redis_url: str = "redis://localhost:6379/1"
+    redis_url: str = "redis://localhost:6379/2"
     redis_key_prefix: str = "yuki:"
 
     # JWT 与 Refresh Cookie 会话传输(Access 全端走 Bearer, 仅 Web Refresh 走 HttpOnly Cookie)
@@ -103,10 +103,14 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_security(self) -> Self:
+        if self.cookie_samesite == "none" and not self.cookie_secure:
+            raise ValueError("COOKIE_SAMESITE=none 时必须启用 COOKIE_SECURE=true")
         if self.is_production:
             jwt_secret = self.jwt_secret_key.get_secret_value().strip()
             if jwt_secret in _FORBIDDEN_PROD_JWT_SECRETS or len(jwt_secret.encode("utf-8")) < 32:
                 raise ValueError("生产环境必须配置至少 32 字节的非占位 JWT_SECRET_KEY")
+            if not self.cookie_secure:
+                raise ValueError("生产环境必须启用 COOKIE_SECURE=true")
         return self
 
 

@@ -108,6 +108,31 @@ def create_rate_limiter(settings: Settings) -> AsyncRateLimiter:
     return AsyncRateLimiter(settings)
 
 
+async def enforce_rate_limit(
+    request: Request,
+    *,
+    rule: str,
+    scope: str,
+    identifier: str,
+    fail_open: bool = True,
+) -> None:
+    """执行一次限流校验并在超限或故障拒绝时抛出标准业务异常"""
+    limiter: AsyncRateLimiter = request.app.state.rate_limiter
+    decision = await limiter.hit(
+        rule=rule,
+        scope=scope,
+        identifier=identifier,
+        fail_open=fail_open,
+    )
+    if not decision.allowed:
+        if decision.storage_unavailable:
+            raise BusinessException(CommonApiCode.SERVICE_UNAVAILABLE)
+        headers = (
+            {"Retry-After": str(decision.retry_after)} if decision.retry_after is not None else None
+        )
+        raise BusinessException(CommonApiCode.TOO_MANY_REQUESTS, headers=headers)
+
+
 def rate_limit(
     rule: str,
     *,
@@ -119,22 +144,12 @@ def rate_limit(
     parse(rule)
 
     async def _dependency(request: Request) -> None:
-        limiter: AsyncRateLimiter = request.app.state.rate_limiter
-        identifier = key_fn(request)
-        decision = await limiter.hit(
+        await enforce_rate_limit(
+            request,
             rule=rule,
             scope=scope,
-            identifier=identifier,
+            identifier=key_fn(request),
             fail_open=fail_open,
         )
-        if not decision.allowed:
-            if decision.storage_unavailable:
-                raise BusinessException(CommonApiCode.SERVICE_UNAVAILABLE)
-            headers = (
-                {"Retry-After": str(decision.retry_after)}
-                if decision.retry_after is not None
-                else None
-            )
-            raise BusinessException(CommonApiCode.TOO_MANY_REQUESTS, headers=headers)
 
     return _dependency

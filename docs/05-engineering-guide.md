@@ -11,7 +11,7 @@
 | 基础设施 | 隔离方式 | 约定说明 |
 | --- | --- | --- |
 | PostgreSQL | 独立数据库名 | 在共享实例中创建并使用独立库（如 `yuki_dev`），所有迁移仅作用于该库 |
-| Redis | 独立 DB 号或统一键前缀 | 指定专用 Redis DB 编号，并在应用层统一使用 `yuki:` 键前缀避免冲突 |
+| Redis | 独立 DB 号与统一键前缀 | 使用共享 Redis 的专用 DB `2`（避开 DB `0` 默认库与 DB `1`），并在应用层统一使用 `yuki:` 键前缀避免冲突 |
 | RustFS（S3） | 独立双桶名 | 创建项目专用公开桶（如 `yuki-public-dev`）与私有桶（如 `yuki-private-dev`），私有桶为 `temp/` 前缀配置 S3 Lifecycle 自动清理规则 |
 
 ### 开发期运行方式
@@ -54,7 +54,7 @@
 | JWT 与加密 | `JWT_SECRET_KEY`、`JWT_ACCESS_TTL_MINUTES`、`JWT_REFRESH_TTL_DAYS`、`BYOK_ENCRYPTION_KEY` | Access/Refresh JWT 签名密钥与 BYOK 托管密钥的 AES-GCM 主密钥（独立密钥，不可混用） |
 | OAuth | `GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET`、`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`OAUTH_ALLOWED_REDIRECT_SCHEMES` | Google Cloud Console 与 GitHub OAuth Apps 申请；限制允许回调的桌面/移动端 Scheme |
 | RustFS（S3） | `S3_ENDPOINT_URL`、`S3_PUBLIC_ENDPOINT_URL`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_PUBLIC_BUCKET`、`S3_PRIVATE_BUCKET`、`S3_REGION` | 区分内网端点与面向客户端签发预签名 URL 的外部可访问端点，以及公开/私有两桶名称 |
-| 初始管理员 | `BOOTSTRAP_ADMIN_USERNAME`、`BOOTSTRAP_ADMIN_PASSWORD` | 首次初始化空库时通过独立初始化命令创建首位 `admin` 账号，运行时不自动覆写 |
+| 初始管理员 | `uv run python -m yuki.cli create-admin` | 首次初始化空库后通过 CLI 幂等创建首位 `admin` 账号，不提供公网接口且拒绝覆写同名账号 |
 
 ## 线上部署拓扑
 

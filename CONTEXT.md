@@ -21,8 +21,10 @@
 - [工程与环境指南](docs/05-engineering-guide.md)：本地共享基础设施隔离规范、环境变量来源、服务与部署拓扑
 - [AI 与外部 API 设计](docs/06-ai-design.md)：BYOK 凭证安全模型、Provider 适配层、语音与文档 AI 增强流水线
 - [数据库设计约定](docs/03-database-design/00-conventions.md)：PostgreSQL 主键（UUIDv7）、时间字段、约束命名与事务边界规范
+- [账号与认证表设计](docs/03-database-design/01-auth-and-users.md)：`user_accounts`、`user_identities`、`auth_sessions` 字段、索引与建表 SQL
 - [公共响应规范与业务码](docs/04-api-design/00-api-codes.md)：统一响应体 `ApiResponse`、分页结构与全局公共业务码 `CommonApiCode`
-- 各业务模块数据表与接口文档（`docs/03-database-design/`、`docs/04-api-design/`）：按约定随迁移与业务接口代码落地后归档
+- [账号与认证接口文档](docs/04-api-design/01-auth-and-users-api.md)：`/api/v1/auth/*` 与 `/api/v1/users/me` 请求、响应与业务码契约
+- 其余业务模块数据表与接口文档（`docs/03-database-design/`、`docs/04-api-design/`）：按约定随迁移与业务接口代码落地后归档
 
 ## 长期架构与开发约定
 
