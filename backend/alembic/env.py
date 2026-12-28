@@ -8,13 +8,14 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from yuki.core.config import get_settings
 from yuki.core.database import Base
+from yuki.modules.auth import models as _auth_models  # noqa: F401
+from yuki.modules.users import models as _users_models  # noqa: F401
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# 业务模型落地后在此处导入以注册至 Base.metadata
 target_metadata = Base.metadata
 
 
