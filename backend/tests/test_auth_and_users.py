@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yuki.cli import create_admin_account
 from yuki.common.exceptions import BusinessException
 from yuki.core.config import AppEnv, Settings
-from yuki.core.security import AccountType, AuthTransport, Role
+from yuki.core.security import AccountType, AuthTransport, Role, decode_access_token
 from yuki.modules.auth import service as auth_service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
 from yuki.modules.auth.schemas import ChangePasswordRequest, LoginRequest
@@ -80,15 +80,16 @@ async def test_register_profile_and_case_insensitive_username(
     assert patched["avatar_url"] == "https://s3.yuki.example.com/public/a.webp"
     assert patched["email"] is None
 
-    # 5. display_name=null 与空白 avatar_url 必须返回 422, 不得误清空已有头像
+    # 5. display_name=null、空白与非法 URL 必须返回 422, 不得误清空已有头像
     r_null_name = await pg_client.patch(
         "/api/v1/users/me", headers=headers, json={"display_name": None}
     )
     assert r_null_name.status_code == 422
-    r_blank_avatar = await pg_client.patch(
-        "/api/v1/users/me", headers=headers, json={"avatar_url": "   "}
-    )
-    assert r_blank_avatar.status_code == 422
+    for bad_avatar in ("   ", "https://:443", "https://example.com:abc"):
+        r_bad_avatar = await pg_client.patch(
+            "/api/v1/users/me", headers=headers, json={"avatar_url": bad_avatar}
+        )
+        assert r_bad_avatar.status_code == 422, bad_avatar
     r_check = await pg_client.get("/api/v1/users/me", headers=headers)
     assert r_check.json()["data"]["avatar_url"] == "https://s3.yuki.example.com/public/a.webp"
 
@@ -243,12 +244,20 @@ async def test_disabled_account_registration_toggle_and_admin_cli(
     assert login_data["user"]["account_type"] == "admin"
     assert login_data["user"]["role"] == "admin"
 
-    # 3. 禁用账号后既不能刷新也不能登录
+    # 3. 禁用账号后既不能刷新、不能登录, 也不能用未过期的旧 Access Token 改密
     async with db_session_factory() as session:
         acc = await get_user_by_username(session, "RootAdmin")
         assert acc is not None
         acc.status = UserStatus.DISABLED.value
         await session.commit()
+
+    r_chg_disabled = await pg_client.post(
+        "/api/v1/auth/password",
+        headers={"Authorization": f"Bearer {login_data['access_token']}"},
+        json={"current_password": "AdminPass!2026", "new_password": "AdminPass!2027"},
+    )
+    assert r_chg_disabled.status_code == 403
+    assert r_chg_disabled.json()["code"] == "AUTH_ACCOUNT_DISABLED"
 
     r_ref = await pg_client.post(
         "/api/v1/auth/refresh",
@@ -326,14 +335,15 @@ async def test_login_and_change_password_concurrency_and_password_rate_limit(
     login_task = asyncio.create_task(_run_interleaved_login())
     await login_started.wait()
 
-    # 另一条独立数据库会话在此时完成改密并提交
+    # 另一条独立数据库会话在此时完成改密并提交(传入真实当前 session_id 以验证保留当前设备会话)
+    reg_session_id = decode_access_token(reg_data["access_token"], settings).session_id
     async with db_session_factory() as chg_session:
         account = await get_user_by_username(chg_session, "race_user")
         assert account is not None
         await auth_service.change_password(
             chg_session,
             user_id=account.id,
-            current_session_id=account.id,
+            current_session_id=reg_session_id,
             payload=ChangePasswordRequest(
                 current_password="OldPass!123",
                 new_password="NewPass!456",
@@ -344,6 +354,13 @@ async def test_login_and_change_password_concurrency_and_password_rate_limit(
     with pytest.raises(BusinessException) as exc_info:
         await login_task
     assert exc_info.value.api_code.code == "AUTH_INVALID_CREDENTIALS"
+
+    # 验证改密后保留的当前注册会话仍可正常刷新
+    r_keep = await pg_client.post(
+        "/api/v1/auth/refresh",
+        json={"token_transport": "body", "refresh_token": reg_data["refresh_token"]},
+    )
+    assert r_keep.status_code == 200
 
     # 恢复原验密函数并验证改密接口按 user_id 限流生效
     monkeypatch.setattr(auth_service, "verify_password_async", real_verify)

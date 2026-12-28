@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Self
-from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator, model_validator
 
 from yuki.common.schemas import BaseSchema
 from yuki.core.security import AccountType, Role
@@ -66,10 +65,9 @@ class UpdateProfileRequest(BaseModel):
         max_length=EMAIL_MAX_LENGTH,
         description="联系邮箱(传 null 可清空)",
     )
-    avatar_url: str | None = Field(
+    avatar_url: HttpUrl | None = Field(
         default=None,
-        max_length=AVATAR_URL_MAX_LENGTH,
-        description="头像链接(仅允许 http/https, 传 null 可清空)",
+        description="头像链接(仅允许合法 http/https URL, 传 null 可清空)",
     )
 
     @field_validator("display_name")
@@ -84,14 +82,10 @@ class UpdateProfileRequest(BaseModel):
 
     @field_validator("avatar_url")
     @classmethod
-    def _validate_avatar_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        parsed = urlparse(cleaned)
-        if not cleaned or parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("头像地址必须为合法的 http 或 https URL")
-        return cleaned
+    def _validate_avatar_url_length(cls, value: HttpUrl | None) -> HttpUrl | None:
+        if value is not None and len(str(value)) > AVATAR_URL_MAX_LENGTH:
+            raise ValueError(f"头像地址长度不能超过 {AVATAR_URL_MAX_LENGTH} 字符")
+        return value
 
     @model_validator(mode="after")
     def _reject_null_display_name(self) -> Self:

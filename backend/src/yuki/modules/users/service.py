@@ -26,11 +26,9 @@ async def update_profile(
     if account is None:
         raise BusinessException(UserApiCode.USER_NOT_FOUND)
 
-    updates = payload.model_dump(exclude_unset=True)
+    updates = payload.model_dump(mode="json", exclude_unset=True)
     if updates:
         for field_name, value in updates.items():
-            if field_name == "email" and value is not None:
-                value = str(value)
             setattr(account, field_name, value)
         await session.commit()
 

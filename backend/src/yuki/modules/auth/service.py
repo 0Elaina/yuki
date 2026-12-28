@@ -358,6 +358,8 @@ async def change_password(
     locked = await get_user_by_id_for_update(session, user_id)
     if locked is None:
         raise BusinessException(UserApiCode.USER_NOT_FOUND)
+    if locked.status != UserStatus.ACTIVE.value:
+        raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
     if locked.password_hash != snapshot_hash:
         raise BusinessException(AuthApiCode.AUTH_CURRENT_PASSWORD_INVALID)
 
