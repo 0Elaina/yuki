@@ -1,0 +1,25 @@
+# Python 编译与构建产物
+__pycache__/
+*.py[oc]
+*.pyd
+*.so
+build/
+dist/
+wheels/
+*.egg-info/
+
+# 虚拟环境
+.venv/
+
+# 测试、检查与类型缓存
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 环境变量与运行日志
+.env
+.env.*
+!.env.example
+logs/
+*.log
