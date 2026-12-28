@@ -72,9 +72,20 @@ def test_production_rejects_empty_and_placeholder_jwt_secrets() -> None:
         with pytest.raises(ValidationError):
             Settings(app_env=AppEnv.PRODUCTION, jwt_secret_key=SecretStr(bad_secret))
 
+    # 生产环境未开 cookie_secure 或任意环境 samesite=none 配 cookie_secure=false 均须拒绝
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env=AppEnv.PRODUCTION,
+            jwt_secret_key=SecretStr("prod-random-secret-key-with-at-least-32-bytes-ok"),
+            cookie_secure=False,
+        )
+    with pytest.raises(ValidationError):
+        Settings(app_env=AppEnv.DEVELOPMENT, cookie_samesite="none", cookie_secure=False)
+
     valid = Settings(
         app_env=AppEnv.PRODUCTION,
         jwt_secret_key=SecretStr("prod-random-secret-key-with-at-least-32-bytes-ok"),
+        cookie_secure=True,
     )
     assert valid.is_production is True
 

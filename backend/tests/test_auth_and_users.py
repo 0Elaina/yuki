@@ -1,11 +1,18 @@
+import asyncio
+
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from yuki.cli import create_admin_account
-from yuki.core.security import AccountType, Role
+from yuki.common.exceptions import BusinessException
+from yuki.core.config import AppEnv, Settings
+from yuki.core.security import AccountType, AuthTransport, Role
+from yuki.modules.auth import service as auth_service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
+from yuki.modules.auth.schemas import ChangePasswordRequest, LoginRequest
 from yuki.modules.users.constants import UserStatus
 from yuki.modules.users.repository import get_user_by_username
 
@@ -72,6 +79,18 @@ async def test_register_profile_and_case_insensitive_username(
     assert patched["display_name"] == "Alice Updated"
     assert patched["avatar_url"] == "https://s3.yuki.example.com/public/a.webp"
     assert patched["email"] is None
+
+    # 5. display_name=null 与空白 avatar_url 必须返回 422, 不得误清空已有头像
+    r_null_name = await pg_client.patch(
+        "/api/v1/users/me", headers=headers, json={"display_name": None}
+    )
+    assert r_null_name.status_code == 422
+    r_blank_avatar = await pg_client.patch(
+        "/api/v1/users/me", headers=headers, json={"avatar_url": "   "}
+    )
+    assert r_blank_avatar.status_code == 422
+    r_check = await pg_client.get("/api/v1/users/me", headers=headers)
+    assert r_check.json()["data"]["avatar_url"] == "https://s3.yuki.example.com/public/a.webp"
 
 
 async def test_cookie_transport_refresh_rotation_and_reuse_detection(
@@ -254,5 +273,97 @@ async def test_disabled_account_registration_toggle_and_admin_cli(
         )
         assert r_closed.status_code == 403
         assert r_closed.json()["code"] == "AUTH_REGISTRATION_DISABLED"
+    finally:
+        pg_app.dependency_overrides.clear()
+
+
+async def test_login_and_change_password_concurrency_and_password_rate_limit(
+    pg_app: FastAPI,
+    pg_client: httpx.AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r_reg = await pg_client.post(
+        "/api/v1/auth/register",
+        json={"username": "race_user", "password": "OldPass!123", "token_transport": "body"},
+    )
+    assert r_reg.status_code == 200
+    reg_data = r_reg.json()["data"]
+    user_headers = {"Authorization": f"Bearer {reg_data['access_token']}"}
+
+    # 1. 双数据库会话交错: 登录在验密阶段暂停期间改密提交, 恢复后旧密码登录必须被行锁复检拒绝
+    login_started = asyncio.Event()
+    allow_login_continue = asyncio.Event()
+    real_verify = auth_service.verify_password_async
+
+    async def _slow_login_verify(plain: str, hashed: str) -> bool:
+        if plain == "OldPass!123" and not login_started.is_set():
+            login_started.set()
+            await allow_login_continue.wait()
+        return await real_verify(plain, hashed)
+
+    monkeypatch.setattr(auth_service, "verify_password_async", _slow_login_verify)
+    settings = Settings(
+        app_env=AppEnv.TESTING,
+        log_to_file=False,
+        jwt_secret_key=SecretStr("integration-test-jwt-secret-key-0123456789"),
+    )
+
+    async def _run_interleaved_login() -> None:
+        async with db_session_factory() as login_session:
+            await auth_service.login_with_password(
+                login_session,
+                payload=LoginRequest(
+                    username="race_user",
+                    password="OldPass!123",
+                    token_transport=AuthTransport.BODY,
+                ),
+                settings=settings,
+                ip_address="127.0.0.1",
+                user_agent="test-race",
+            )
+
+    login_task = asyncio.create_task(_run_interleaved_login())
+    await login_started.wait()
+
+    # 另一条独立数据库会话在此时完成改密并提交
+    async with db_session_factory() as chg_session:
+        account = await get_user_by_username(chg_session, "race_user")
+        assert account is not None
+        await auth_service.change_password(
+            chg_session,
+            user_id=account.id,
+            current_session_id=account.id,
+            payload=ChangePasswordRequest(
+                current_password="OldPass!123",
+                new_password="NewPass!456",
+            ),
+        )
+
+    allow_login_continue.set()
+    with pytest.raises(BusinessException) as exc_info:
+        await login_task
+    assert exc_info.value.api_code.code == "AUTH_INVALID_CREDENTIALS"
+
+    # 恢复原验密函数并验证改密接口按 user_id 限流生效
+    monkeypatch.setattr(auth_service, "verify_password_async", real_verify)
+    pg_app.dependency_overrides[get_auth_settings] = lambda: AuthSettings(
+        auth_password_rate_limit="2/minute"
+    )
+    try:
+        for _ in range(2):
+            r_try = await pg_client.post(
+                "/api/v1/auth/password",
+                headers=user_headers,
+                json={"current_password": "WrongPass!1", "new_password": "Another!789"},
+            )
+            assert r_try.status_code == 400
+        r_limited = await pg_client.post(
+            "/api/v1/auth/password",
+            headers=user_headers,
+            json={"current_password": "WrongPass!1", "new_password": "Another!789"},
+        )
+        assert r_limited.status_code == 429
+        assert "retry-after" in r_limited.headers
     finally:
         pg_app.dependency_overrides.clear()

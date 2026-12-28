@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,17 +26,12 @@ async def update_profile(
     if account is None:
         raise BusinessException(UserApiCode.USER_NOT_FOUND)
 
-    fields = payload.model_fields_set
-    if "display_name" in fields and payload.display_name is not None:
-        account.display_name = payload.display_name
-    if "email" in fields:
-        account.email = str(payload.email) if payload.email is not None else None
-    if "avatar_url" in fields:
-        account.avatar_url = payload.avatar_url
-
-    if fields:
-        account.updated_at = datetime.now(UTC)
+    updates = payload.model_dump(exclude_unset=True)
+    if updates:
+        for field_name, value in updates.items():
+            if field_name == "email" and value is not None:
+                value = str(value)
+            setattr(account, field_name, value)
         await session.commit()
-        await session.refresh(account)
 
     return UserProfileResponse.from_account(account)

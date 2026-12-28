@@ -11,6 +11,7 @@ from limits.aio.storage import MemoryStorage
 from limits.aio.strategies import MovingWindowRateLimiter
 from pydantic import SecretStr
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from yuki.core.config import AppEnv, Settings
@@ -53,6 +54,12 @@ async def db_engine() -> AsyncIterator[AsyncEngine]:
     url = _resolve_test_db_url()
     if not url:
         pytest.skip("未配置 TEST_DATABASE_URL, 跳过 PostgreSQL 集成测试")
+
+    db_name = (make_url(url).database or "").lower()
+    if "test" not in db_name:
+        raise RuntimeError(
+            f"TEST_DATABASE_URL 必须指向名称含 test 的独立测试库, 拒绝操作: {db_name!r}"
+        )
 
     settings = Settings(
         app_env=AppEnv.TESTING,

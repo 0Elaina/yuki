@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Self
 from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from yuki.common.schemas import BaseSchema
 from yuki.core.security import AccountType, Role
@@ -88,9 +88,13 @@ class UpdateProfileRequest(BaseModel):
         if value is None:
             return None
         cleaned = value.strip()
-        if not cleaned:
-            return None
         parsed = urlparse(cleaned)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        if not cleaned or parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
             raise ValueError("头像地址必须为合法的 http 或 https URL")
         return cleaned
+
+    @model_validator(mode="after")
+    def _reject_null_display_name(self) -> Self:
+        if "display_name" in self.model_fields_set and self.display_name is None:
+            raise ValueError("展示名称不能为空")
+        return self
