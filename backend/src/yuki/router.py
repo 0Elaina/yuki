@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from yuki.common.codes import CommonApiCode
 from yuki.common.response import ApiResponse
+from yuki.modules.users.router import router as users_router
 
 root_router = APIRouter()
 api_v1_router = APIRouter(prefix="/api/v1")
@@ -62,4 +63,5 @@ async def health_ready(request: Request, response: Response) -> ApiResponse[dict
 
 
 # 后续各业务模块的 v1 子路由统一挂载至 api_v1_router
+api_v1_router.include_router(users_router)
 root_router.include_router(api_v1_router)
