@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     database_max_overflow: int = Field(default=20, ge=0)
 
     # Redis 缓存与限流
-    redis_url: str = "redis://localhost:6379/1"
+    redis_url: str = "redis://localhost:6379/2"
     redis_key_prefix: str = "yuki:"
 
     # JWT 与 Refresh Cookie 会话传输(Access 全端走 Bearer, 仅 Web Refresh 走 HttpOnly Cookie)
