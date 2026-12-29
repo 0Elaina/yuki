@@ -8,6 +8,16 @@ from yuki.modules.auth.constants import OAuthProvider
 from yuki.modules.auth.models import UserIdentity
 
 
+async def get_identity_by_id(
+    session: AsyncSession,
+    identity_id: UUID,
+) -> UserIdentity | None:
+    """按主键查询第三方身份绑定记录"""
+    stmt = select(UserIdentity).where(UserIdentity.id == identity_id)
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
 async def get_identity_by_provider_uid(
     session: AsyncSession,
     *,

@@ -1,10 +1,12 @@
+import hmac
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import httpx
 from authlib.common.errors import AuthlibBaseError
 from authlib.integrations.httpx_client import AsyncOAuth2Client
+from authlib.integrations.httpx_client._compat import httpx2
+from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from loguru import logger
 from pydantic import HttpUrl, TypeAdapter, ValidationError
 
@@ -14,7 +16,7 @@ from yuki.modules.auth.config import AuthSettings, OAuthCredentials
 from yuki.modules.auth.constants import AuthApiCode, OAuthProvider
 from yuki.modules.users.constants import AVATAR_URL_MAX_LENGTH
 
-_HTTP_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
+_HTTP_TIMEOUT = httpx2.Timeout(15.0, connect=5.0)
 _GITHUB_API_HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -59,14 +61,20 @@ _PROVIDER_SPECS: dict[OAuthProvider, _ProviderSpec] = {
 }
 
 
+def verify_pkce_s256(code_verifier: str, expected_challenge: str) -> bool:
+    """按 RFC 7636 S256 常量时间校验客户端 PKCE 持有证明"""
+    computed = create_s256_code_challenge(code_verifier)
+    return hmac.compare_digest(computed, expected_challenge)
+
+
 def _extract_origin(raw_url: str) -> tuple[str, str, int] | None:
-    parsed = urlsplit(raw_url.strip())
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"} or not parsed.hostname:
-        return None
     try:
+        parsed = urlsplit(raw_url.strip())
         port = parsed.port
     except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
         return None
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
     return (scheme, parsed.hostname.lower(), effective_port)
@@ -83,7 +91,12 @@ def validate_oauth_redirect_uri(
     if not cleaned or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
         raise BusinessException(AuthApiCode.AUTH_OAUTH_REDIRECT_URI_INVALID)
 
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise BusinessException(AuthApiCode.AUTH_OAUTH_REDIRECT_URI_INVALID) from exc
+
     scheme = parsed.scheme.lower()
     if not scheme or parsed.username is not None or parsed.password is not None or parsed.fragment:
         raise BusinessException(AuthApiCode.AUTH_OAUTH_REDIRECT_URI_INVALID)
@@ -91,10 +104,6 @@ def validate_oauth_redirect_uri(
     if scheme in {"http", "https"}:
         if not parsed.hostname:
             raise BusinessException(AuthApiCode.AUTH_OAUTH_REDIRECT_URI_INVALID)
-        try:
-            port = parsed.port
-        except ValueError as exc:
-            raise BusinessException(AuthApiCode.AUTH_OAUTH_REDIRECT_URI_INVALID) from exc
 
         host = parsed.hostname.lower()
         if (
@@ -181,7 +190,7 @@ async def _fetch_github_primary_email(client: AsyncOAuth2Client) -> str | None:
         if resp.status_code != 200:
             return None
         items: Any = resp.json()
-    except (httpx.HTTPError, ValueError):
+    except (httpx2.HTTPError, ValueError):
         return None
 
     if not isinstance(items, list):
@@ -204,18 +213,23 @@ async def fetch_oauth_profile(
     callback_url: str,
     code: str,
     code_verifier: str,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> OAuthUserProfile:
-    """使用授权码换取访问令牌并拉取归一化用户资料(事务外执行)"""
+    """使用 Authlib AsyncOAuth2Client(底层 httpx2)换取令牌并拉取归一化资料"""
     spec = _PROVIDER_SPECS[provider]
+    client_kwargs: dict[str, Any] = {
+        "client_id": credentials.client_id,
+        "client_secret": credentials.client_secret,
+        "redirect_uri": callback_url,
+        "code_challenge_method": "S256",
+        "timeout": _HTTP_TIMEOUT,
+        "follow_redirects": False,
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
     try:
-        async with AsyncOAuth2Client(
-            client_id=credentials.client_id,
-            client_secret=credentials.client_secret,
-            redirect_uri=callback_url,
-            code_challenge_method="S256",
-            timeout=_HTTP_TIMEOUT,
-            follow_redirects=False,
-        ) as client:
+        async with AsyncOAuth2Client(**client_kwargs) as client:
             token = await client.fetch_token(
                 spec.token_url,
                 code=code,
@@ -266,7 +280,7 @@ async def fetch_oauth_profile(
             )
     except BusinessException:
         raise
-    except (AuthlibBaseError, httpx.HTTPError, ValueError) as exc:
+    except (AuthlibBaseError, httpx2.HTTPError, ValueError) as exc:
         logger.warning(
             "OAuth 换取用户信息失败 [provider={}]: {}",
             provider.value,

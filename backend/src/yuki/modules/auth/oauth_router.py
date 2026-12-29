@@ -17,6 +17,7 @@ from yuki.modules.auth.cookies import set_refresh_cookie
 from yuki.modules.auth.oauth_schemas import (
     OAuthAuthorizeRequest,
     OAuthAuthorizeResponse,
+    OAuthBindConfirmRequest,
     OAuthExchangeRequest,
     OAuthProvidersResponse,
     UserIdentityItemResponse,
@@ -93,7 +94,7 @@ async def oauth_callback(
 
 @router.post(
     "/oauth/exchange",
-    summary="使用一次性 OAuth ticket 换取登录令牌",
+    summary="使用一次性 OAuth ticket 与 PKCE verifier 换取登录令牌",
     dependencies=[
         Depends(
             rate_limit(
@@ -148,6 +149,20 @@ async def _oauth_bind_rate_limit(
     )
 
 
+async def _oauth_bind_confirm_rate_limit(
+    request: Request,
+    principal: CurrentPrincipal,
+    auth_settings: Annotated[AuthSettings, Depends(get_auth_settings)],
+) -> None:
+    await enforce_rate_limit(
+        request,
+        rule=auth_settings.auth_oauth_exchange_rate_limit,
+        scope="auth.oauth.bind_confirm",
+        identifier=str(principal.user_id),
+        fail_open=False,
+    )
+
+
 @router.post(
     "/identities/{provider}/bind",
     summary="发起手动绑定第三方 OAuth 身份",
@@ -166,12 +181,36 @@ async def bind_identity(
         session,
         redis_client,
         user_id=principal.user_id,
+        session_id=principal.session_id,
         provider=provider,
         payload=payload,
         settings=settings,
         auth_settings=auth_settings,
     )
     return ApiResponse.success(OAuthAuthorizeResponse(authorize_url=authorize_url))
+
+
+@router.post(
+    "/identities/bind/confirm",
+    summary="携带发起端凭据与 PKCE verifier 确认完成 OAuth 身份绑定",
+    dependencies=[Depends(_oauth_bind_confirm_rate_limit)],
+)
+async def confirm_bind_identity(
+    payload: OAuthBindConfirmRequest,
+    principal: CurrentPrincipal,
+    session: DbSession,
+    redis_client: RedisClient,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> ApiResponse[UserIdentityItemResponse]:
+    item = await oauth_service.confirm_oauth_bind(
+        session,
+        redis_client,
+        user_id=principal.user_id,
+        session_id=principal.session_id,
+        payload=payload,
+        settings=settings,
+    )
+    return ApiResponse.success(item)
 
 
 @router.delete("/identities/{provider}", summary="解绑指定第三方 OAuth 身份")
