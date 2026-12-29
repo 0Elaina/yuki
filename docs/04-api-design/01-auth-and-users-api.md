@@ -13,6 +13,16 @@
 | 404 | `AUTH_SESSION_NOT_FOUND` | 目标会话不存在 |
 | 400 | `AUTH_CURRENT_PASSWORD_INVALID` | 当前密码错误 |
 | 400 | `AUTH_PASSWORD_UNCHANGED` | 新密码不能与当前密码相同 |
+| 503 | `AUTH_OAUTH_PROVIDER_NOT_CONFIGURED` | 当前未启用该第三方登录方式 |
+| 400 | `AUTH_OAUTH_REDIRECT_URI_INVALID` | 回调重定向地址不在允许范围内 |
+| 401 | `AUTH_OAUTH_STATE_INVALID` | OAuth 状态已失效或已使用, 请重新发起授权 |
+| 401 | `AUTH_OAUTH_TICKET_INVALID` | OAuth 换票凭据无效或已过期 |
+| 400 | `AUTH_OAUTH_DENIED` | 已取消第三方授权 |
+| 502 | `AUTH_OAUTH_EXCHANGE_FAILED` | 第三方身份认证响应异常, 请稍后重试 |
+| 409 | `AUTH_OAUTH_PROVIDER_ALREADY_BOUND` | 当前账号已绑定该第三方平台 |
+| 409 | `AUTH_OAUTH_IDENTITY_CONFLICT` | 该第三方账号已绑定到其他用户 |
+| 404 | `AUTH_IDENTITY_NOT_FOUND` | 未绑定该第三方身份 |
+| 400 | `AUTH_LAST_LOGIN_METHOD` | 至少须保留一种可用登录方式, 请先设置密码或绑定其他平台 |
 | 404 | `USER_NOT_FOUND` | 用户不存在 |
 
 ## POST /api/v1/auth/register
@@ -384,3 +394,252 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 | 401 | `UNAUTHORIZED` |
 | 404 | `USER_NOT_FOUND` |
 | 422 | `VALIDATION_ERROR` |
+
+## GET /api/v1/auth/oauth/providers
+
+公开返回服务端当前已完整配置并启用的第三方 OAuth 平台列表。
+
+**请求参数**
+
+无请求参数
+
+**响应示例**
+
+```json
+{
+  "code": "SUCCESS",
+  "message": "响应成功",
+  "data": {
+    "providers": ["google", "github"]
+  }
+}
+```
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 200 | `SUCCESS` |
+
+## POST /api/v1/auth/oauth/{provider}/authorize
+
+发起 Google 或 GitHub OAuth2 PKCE 登录授权，写入 5 分钟有效 Redis `state` 并返回跳转链接。
+
+**请求参数**
+
+| 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
+| --- | --- | --- | --- | --- |
+| provider | string | path | ✅ | 第三方平台（`google`: Google，`github`: GitHub） |
+| redirect_uri | string | body | ✅ | 授权完成后的端上回调地址，须命中 Web 白名单、Android 自定义 Scheme 或 RFC 8252 桌面 Loopback |
+
+**响应示例**
+
+```json
+{
+  "code": "SUCCESS",
+  "message": "响应成功",
+  "data": {
+    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=..."
+  }
+}
+```
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 200 | `SUCCESS` |
+| 400 | `AUTH_OAUTH_REDIRECT_URI_INVALID` |
+| 422 | `VALIDATION_ERROR` |
+| 429 | `TOO_MANY_REQUESTS` |
+| 503 | `AUTH_OAUTH_PROVIDER_NOT_CONFIGURED` |
+| 503 | `SERVICE_UNAVAILABLE` |
+
+## GET /api/v1/auth/oauth/{provider}/callback
+
+第三方 OAuth 统一回调入口；原子消费 Redis `state` 后完成登录换票或身份绑定并 302 重定向回端上。
+
+**请求参数**
+
+| 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
+| --- | --- | --- | --- | --- |
+| provider | string | path | ✅ | 第三方平台（`google`: Google，`github`: GitHub） |
+| code | string | query | ❌ | 第三方返回的授权码（取消授权时可为空） |
+| state | string | query | ❌ | 发起授权时生成的防 CSRF 状态码（无效时直接返回 401 JSON） |
+| error | string | query | ❌ | 第三方返回的错误标识（如 `access_denied`） |
+
+**响应示例**
+
+```json
+{
+  "code": "AUTH_OAUTH_STATE_INVALID",
+  "message": "OAuth 状态已失效或已使用, 请重新发起授权",
+  "data": null
+}
+```
+
+> 正常及可信 `state` 下的业务错误均返回 `302 Found` 重定向至端上 `redirect_uri`，分别附带 `?ticket=<60s一次性凭据>`（登录成功）、`?bound=<provider>`（绑定成功）或 `?error=<ApiCode.code>`（业务失败，如 `AUTH_OAUTH_DENIED`、`AUTH_REGISTRATION_DISABLED`、`AUTH_ACCOUNT_DISABLED`、`AUTH_OAUTH_IDENTITY_CONFLICT`、`AUTH_OAUTH_PROVIDER_ALREADY_BOUND`、`AUTH_OAUTH_EXCHANGE_FAILED`）。
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 302 | `REDIRECT`（携带 `ticket`、`bound` 或 `error` 查询参数） |
+| 401 | `AUTH_OAUTH_STATE_INVALID` |
+| 503 | `SERVICE_UNAVAILABLE` |
+
+## POST /api/v1/auth/oauth/exchange
+
+原子消费 60 秒一次性 `ticket`，按 `token_transport` 创建登录会话并返回标准令牌响应。
+
+**请求参数**
+
+| 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
+| --- | --- | --- | --- | --- |
+| ticket | string | body | ✅ | OAuth 回调重定向附带的一次性换票凭据 |
+| token_transport | string | body | ❌ | 刷新令牌载体，默认 `body`（`cookie`: 下发 HttpOnly Cookie 且响应体 `refresh_token` 为 `null`，`body`: 响应体返回） |
+
+**响应示例**
+
+```json
+{
+  "code": "SUCCESS",
+  "message": "响应成功",
+  "data": {
+    "access_token": "eyJhbGciOiJIUzI1NiIs...",
+    "token_type": "bearer",
+    "expires_in": 1200,
+    "token_transport": "body",
+    "refresh_token": "eyJhbGciOiJIUzI1NiIs...",
+    "user": {
+      "id": "01940b12-8a40-7000-8000-000000000001",
+      "username": "elaina",
+      "display_name": "Elaina",
+      "email": "elaina@gmail.com",
+      "avatar_url": "https://lh3.googleusercontent.com/a/avatar.png",
+      "account_type": "user",
+      "role": "user",
+      "status": "active",
+      "has_password": false,
+      "last_login_at": "2026-12-29T06:25:00Z",
+      "created_at": "2026-12-29T06:25:00Z"
+    }
+  }
+}
+```
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 200 | `SUCCESS` |
+| 401 | `AUTH_OAUTH_TICKET_INVALID` |
+| 403 | `AUTH_ACCOUNT_DISABLED` |
+| 422 | `VALIDATION_ERROR` |
+| 429 | `TOO_MANY_REQUESTS` |
+| 503 | `SERVICE_UNAVAILABLE` |
+
+## GET /api/v1/auth/identities
+
+查询当前登录账号名下已绑定的第三方 OAuth 身份列表。
+
+**请求参数**
+
+| 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
+| --- | --- | --- | --- | --- |
+| Authorization | string | header | ✅ | `Bearer <access_token>` |
+
+**响应示例**
+
+```json
+{
+  "code": "SUCCESS",
+  "message": "响应成功",
+  "data": [
+    {
+      "provider": "github",
+      "provider_username": "dev42",
+      "provider_email": "dev@example.com",
+      "created_at": "2026-12-29T06:25:00Z"
+    }
+  ]
+}
+```
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 200 | `SUCCESS` |
+| 401 | `UNAUTHORIZED` |
+
+## POST /api/v1/auth/identities/{provider}/bind
+
+已登录用户发起手动绑定 Google 或 GitHub 身份，前置校验账号活跃态与未重复绑定后返回授权链接。
+
+**请求参数**
+
+| 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
+| --- | --- | --- | --- | --- |
+| Authorization | string | header | ✅ | `Bearer <access_token>` |
+| provider | string | path | ✅ | 第三方平台（`google`: Google，`github`: GitHub） |
+| redirect_uri | string | body | ✅ | 绑定完成后跳回的端上回调地址（须在白名单内） |
+
+**响应示例**
+
+```json
+{
+  "code": "SUCCESS",
+  "message": "响应成功",
+  "data": {
+    "authorize_url": "https://github.com/login/oauth/authorize?response_type=code&client_id=..."
+  }
+}
+```
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 200 | `SUCCESS` |
+| 400 | `AUTH_OAUTH_REDIRECT_URI_INVALID` |
+| 401 | `UNAUTHORIZED` |
+| 403 | `AUTH_ACCOUNT_DISABLED` |
+| 404 | `USER_NOT_FOUND` |
+| 409 | `AUTH_OAUTH_PROVIDER_ALREADY_BOUND` |
+| 422 | `VALIDATION_ERROR` |
+| 429 | `TOO_MANY_REQUESTS` |
+| 503 | `AUTH_OAUTH_PROVIDER_NOT_CONFIGURED` |
+| 503 | `SERVICE_UNAVAILABLE` |
+
+## DELETE /api/v1/auth/identities/{provider}
+
+解绑当前登录账号指定的第三方 OAuth 身份（行锁复检至少保留密码或另一 OAuth 身份）。
+
+**请求参数**
+
+| 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
+| --- | --- | --- | --- | --- |
+| Authorization | string | header | ✅ | `Bearer <access_token>` |
+| provider | string | path | ✅ | 第三方平台（`google`: Google，`github`: GitHub） |
+
+**响应示例**
+
+```json
+{
+  "code": "SUCCESS",
+  "message": "响应成功",
+  "data": null
+}
+```
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 200 | `SUCCESS` |
+| 400 | `AUTH_LAST_LOGIN_METHOD` |
+| 401 | `UNAUTHORIZED` |
+| 403 | `AUTH_ACCOUNT_DISABLED` |
+| 404 | `AUTH_IDENTITY_NOT_FOUND` |
+| 404 | `USER_NOT_FOUND` |
