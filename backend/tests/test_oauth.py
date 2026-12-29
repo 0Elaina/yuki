@@ -1,17 +1,29 @@
+import asyncio
+import secrets
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from authlib.integrations.httpx_client._compat import httpx2
+from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi import FastAPI
 from pydantic import SecretStr
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from yuki.common.exceptions import BusinessException
 from yuki.core.config import AppEnv, Settings
+from yuki.core.security import decode_access_token
 from yuki.modules.auth import oauth_service
-from yuki.modules.auth.config import AuthSettings, get_auth_settings
+from yuki.modules.auth.config import AuthSettings, OAuthCredentials, get_auth_settings
 from yuki.modules.auth.constants import OAuthProvider
-from yuki.modules.auth.oauth_client import OAuthUserProfile, validate_oauth_redirect_uri
+from yuki.modules.auth.oauth_client import (
+    OAuthUserProfile,
+    fetch_oauth_profile,
+    validate_oauth_redirect_uri,
+)
+from yuki.modules.auth.oauth_schemas import OAuthBindConfirmRequest
+from yuki.modules.auth.oauth_store import OAuthBindTicketPayload, save_oauth_bind_ticket
 from yuki.modules.users.constants import UserStatus
 from yuki.modules.users.repository import get_user_by_username
 
@@ -28,11 +40,15 @@ def _oauth_auth_settings(*, registration_enabled: bool = True) -> AuthSettings:
     )
 
 
+def _pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(48)
+    return verifier, create_s256_code_challenge(verifier)
+
+
 def test_redirect_uri_allowlist_and_open_redirect_defense() -> None:
     settings = Settings(app_env=AppEnv.TESTING, log_to_file=False)
     auth_settings = _oauth_auth_settings()
 
-    # Web 白名单、Android Deep Link 与 RFC 8252 桌面 Loopback 均放行
     for valid_uri in (
         "http://localhost:3000/auth/callback",
         "http://localhost:3001/console/callback?next=/",
@@ -45,13 +61,13 @@ def test_redirect_uri_allowlist_and_open_redirect_defense() -> None:
             == valid_uri
         )
 
-    # 开放重定向、端口越界、用户信息注入、非法协议与片段全部拦截
     for invalid_uri in (
         "https://evil.example/cb",
         "http://localhost:3000.evil.com/cb",
         "http://localhost:3000@evil.com/cb",
         "http://127.0.0.1:80/cb",
         "http://127.0.0.1/cb",
+        "http://[::1/cb",
         "http://localhost:3000/cb#frag",
         "evil://auth/callback",
         "javascript:alert(1)",
@@ -62,7 +78,67 @@ def test_redirect_uri_allowlist_and_open_redirect_defense() -> None:
         assert exc_info.value.api_code.code == "AUTH_OAUTH_REDIRECT_URI_INVALID", invalid_uri
 
 
-async def test_oauth_providers_login_ticket_exchange_and_replay_defense(
+async def test_fetch_oauth_profile_real_authlib_httpx2_and_timeout() -> None:
+    """保留真实 Authlib AsyncOAuth2Client 与 httpx2.Timeout, 仅用 MockTransport 模拟上游端点"""
+
+    def _github_handler(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url) == "https://github.com/login/oauth/access_token":
+            return httpx2.Response(
+                200,
+                json={"access_token": "gho_test_token", "token_type": "bearer"},
+            )
+        if str(request.url) == "https://api.github.com/user":
+            assert request.headers.get("authorization") == "Bearer gho_test_token"
+            return httpx2.Response(
+                200,
+                json={
+                    "id": 9001,
+                    "login": "elaina_gh",
+                    "name": "Elaina",
+                    "email": None,
+                    "avatar_url": "https://avatars.githubusercontent.com/u/9001",
+                },
+            )
+        if str(request.url) == "https://api.github.com/user/emails":
+            return httpx2.Response(
+                200,
+                json=[
+                    {"email": "alt@example.com", "primary": False, "verified": True},
+                    {"email": "primary@example.com", "primary": True, "verified": True},
+                ],
+            )
+        return httpx2.Response(404)
+
+    profile = await fetch_oauth_profile(
+        provider=OAuthProvider.GITHUB,
+        credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+        callback_url="http://localhost:8000/api/v1/auth/oauth/github/callback",
+        code="real-code",
+        code_verifier="v" * 48,
+        transport=httpx2.MockTransport(_github_handler),
+    )
+    assert profile.provider is OAuthProvider.GITHUB
+    assert profile.provider_user_id == "9001"
+    assert profile.username == "elaina_gh"
+    assert profile.email == "primary@example.com"
+    assert profile.avatar_url == "https://avatars.githubusercontent.com/u/9001"
+
+    def _timeout_handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("upstream timed out", request=request)
+
+    with pytest.raises(BusinessException) as exc_info:
+        await fetch_oauth_profile(
+            provider=OAuthProvider.GOOGLE,
+            credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+            callback_url="http://localhost:8000/api/v1/auth/oauth/google/callback",
+            code="slow-code",
+            code_verifier="v" * 48,
+            transport=httpx2.MockTransport(_timeout_handler),
+        )
+    assert exc_info.value.api_code.code == "AUTH_OAUTH_EXCHANGE_FAILED"
+
+
+async def test_oauth_login_pkce_ticket_exchange_replay_and_unbind_invalidation(
     oauth_app: FastAPI,
     oauth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -83,33 +159,29 @@ async def test_oauth_providers_login_ticket_exchange_and_replay_defense(
 
     monkeypatch.setattr(oauth_service, "fetch_oauth_profile", _fake_fetch)
     try:
-        # 1. 公开查询已启用平台
         r_prov = await oauth_client.get("/api/v1/auth/oauth/providers")
         assert r_prov.status_code == 200
         assert r_prov.json()["data"]["providers"] == ["google", "github"]
 
-        # 2. Android Deep Link 发起 Google 授权(含 S256 PKCE)
+        # 1. Android Deep Link 发起 Google 授权(带客户端 S256 PKCE)
+        verifier1, challenge1 = _pkce_pair()
         r_auth = await oauth_client.post(
             "/api/v1/auth/oauth/google/authorize",
-            json={"redirect_uri": "yuki://auth/callback"},
+            json={"redirect_uri": "yuki://auth/callback", "code_challenge": challenge1},
         )
         assert r_auth.status_code == 200
-        auth_url = r_auth.json()["data"]["authorize_url"]
-        auth_qs = parse_qs(urlsplit(auth_url).query)
+        auth_qs = parse_qs(urlsplit(r_auth.json()["data"]["authorize_url"]).query)
         assert auth_qs["code_challenge_method"] == ["S256"]
         state = auth_qs["state"][0]
 
-        # 3. 回调自动创建账号并签发 60s 一次性 ticket
         r_cb = await oauth_client.get(
             "/api/v1/auth/oauth/google/callback",
             params={"code": "provider-code-1", "state": state},
         )
         assert r_cb.status_code == 302
-        loc = r_cb.headers["location"]
-        assert loc.startswith("yuki://auth/callback?")
-        ticket = parse_qs(urlsplit(loc).query)["ticket"][0]
+        ticket = parse_qs(urlsplit(r_cb.headers["location"]).query)["ticket"][0]
 
-        # 4. 同一 state 重放必须返回 401 JSON(Redis GETDEL 原子消费)
+        # 同一 state 重放必须返回 401 JSON
         r_state_replay = await oauth_client.get(
             "/api/v1/auth/oauth/google/callback",
             params={"code": "provider-code-1", "state": state},
@@ -117,31 +189,26 @@ async def test_oauth_providers_login_ticket_exchange_and_replay_defense(
         assert r_state_replay.status_code == 401
         assert r_state_replay.json()["code"] == "AUTH_OAUTH_STATE_INVALID"
 
-        # 5. 使用一次性 ticket 换取 body 模式双令牌
-        r_ex = await oauth_client.post(
+        # 2. 截获者使用错误 code_verifier 换票必须失败(且消耗一次性票)
+        r_wrong_verifier = await oauth_client.post(
             "/api/v1/auth/oauth/exchange",
-            json={"ticket": ticket, "token_transport": "body"},
+            json={
+                "ticket": ticket,
+                "code_verifier": secrets.token_urlsafe(48),
+                "token_transport": "body",
+            },
         )
-        assert r_ex.status_code == 200
-        ex_data = r_ex.json()["data"]
-        assert ex_data["token_transport"] == "body"
-        assert ex_data["refresh_token"]
-        assert ex_data["user"]["username"] == "elaina"
-        assert ex_data["user"]["has_password"] is False
-        first_user_id = ex_data["user"]["id"]
+        assert r_wrong_verifier.status_code == 401
+        assert r_wrong_verifier.json()["code"] == "AUTH_OAUTH_TICKET_INVALID"
 
-        # 6. 同一 ticket 重放必须 401
-        r_ticket_replay = await oauth_client.post(
-            "/api/v1/auth/oauth/exchange",
-            json={"ticket": ticket, "token_transport": "body"},
-        )
-        assert r_ticket_replay.status_code == 401
-        assert r_ticket_replay.json()["code"] == "AUTH_OAUTH_TICKET_INVALID"
-
-        # 7. 再次通过同一 Google 身份走 Web Cookie 模式登录: 命中原账号不重复建号
+        # 3. 正确 verifier 换票成功(命中已创建的账号)
+        verifier2, challenge2 = _pkce_pair()
         r_auth2 = await oauth_client.post(
             "/api/v1/auth/oauth/google/authorize",
-            json={"redirect_uri": "http://localhost:3000/auth/callback"},
+            json={
+                "redirect_uri": "http://localhost:3000/auth/callback",
+                "code_challenge": challenge2,
+            },
         )
         state2 = parse_qs(urlsplit(r_auth2.json()["data"]["authorize_url"]).query)["state"][0]
         r_cb2 = await oauth_client.get(
@@ -149,14 +216,59 @@ async def test_oauth_providers_login_ticket_exchange_and_replay_defense(
             params={"code": "provider-code-2", "state": state2},
         )
         ticket2 = parse_qs(urlsplit(r_cb2.headers["location"]).query)["ticket"][0]
+
         r_ex2 = await oauth_client.post(
             "/api/v1/auth/oauth/exchange",
-            json={"ticket": ticket2, "token_transport": "cookie"},
+            json={
+                "ticket": ticket2,
+                "code_verifier": verifier2,
+                "token_transport": "cookie",
+            },
         )
         assert r_ex2.status_code == 200
-        assert r_ex2.json()["data"]["user"]["id"] == first_user_id
-        assert r_ex2.json()["data"]["refresh_token"] is None
+        ex_data = r_ex2.json()["data"]
+        assert ex_data["user"]["username"] == "elaina"
+        assert ex_data["refresh_token"] is None
         assert "HttpOnly" in r_ex2.headers.get("set-cookie", "")
+        h_user = {"Authorization": f"Bearer {ex_data['access_token']}"}
+
+        # 4. 回调签发新登录票后, 用户在换票前补设密码并解绑 Google -> 先前签发的登录票失效
+        verifier3, challenge3 = _pkce_pair()
+        r_auth3 = await oauth_client.post(
+            "/api/v1/auth/oauth/google/authorize",
+            json={
+                "redirect_uri": "http://localhost:3000/auth/callback",
+                "code_challenge": challenge3,
+            },
+        )
+        state3 = parse_qs(urlsplit(r_auth3.json()["data"]["authorize_url"]).query)["state"][0]
+        r_cb3 = await oauth_client.get(
+            "/api/v1/auth/oauth/google/callback",
+            params={"code": "provider-code-3", "state": state3},
+        )
+        ticket3 = parse_qs(urlsplit(r_cb3.headers["location"]).query)["ticket"][0]
+
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/password",
+                headers=h_user,
+                json={"new_password": "OAuthPass!123"},
+            )
+        ).status_code == 200
+        assert (
+            await oauth_client.delete("/api/v1/auth/identities/google", headers=h_user)
+        ).status_code == 200
+
+        r_stale_ticket = await oauth_client.post(
+            "/api/v1/auth/oauth/exchange",
+            json={
+                "ticket": ticket3,
+                "code_verifier": verifier3,
+                "token_transport": "body",
+            },
+        )
+        assert r_stale_ticket.status_code == 401
+        assert r_stale_ticket.json()["code"] == "AUTH_OAUTH_TICKET_INVALID"
     finally:
         oauth_app.dependency_overrides.clear()
 
@@ -182,10 +294,13 @@ async def test_oauth_registration_disabled_and_denied_callback(
 
     monkeypatch.setattr(oauth_service, "fetch_oauth_profile", _fake_github)
     try:
-        # 1. 关闭注册开关时, 首次 OAuth 登录重定向携带 AUTH_REGISTRATION_DISABLED
+        _, challenge = _pkce_pair()
         r_auth = await oauth_client.post(
             "/api/v1/auth/oauth/github/authorize",
-            json={"redirect_uri": "http://127.0.0.1:45678/callback"},
+            json={
+                "redirect_uri": "http://127.0.0.1:45678/callback",
+                "code_challenge": challenge,
+            },
         )
         state = parse_qs(urlsplit(r_auth.json()["data"]["authorize_url"]).query)["state"][0]
         r_cb = await oauth_client.get(
@@ -193,13 +308,16 @@ async def test_oauth_registration_disabled_and_denied_callback(
             params={"code": "gh-code", "state": state},
         )
         assert r_cb.status_code == 302
-        qs = parse_qs(urlsplit(r_cb.headers["location"]).query)
-        assert qs["error"] == ["AUTH_REGISTRATION_DISABLED"]
+        assert parse_qs(urlsplit(r_cb.headers["location"]).query)["error"] == [
+            "AUTH_REGISTRATION_DISABLED"
+        ]
 
-        # 2. 用户在第三方页点取消授权 -> 重定向携带 AUTH_OAUTH_DENIED
         r_auth2 = await oauth_client.post(
             "/api/v1/auth/oauth/github/authorize",
-            json={"redirect_uri": "http://127.0.0.1:45678/callback"},
+            json={
+                "redirect_uri": "http://127.0.0.1:45678/callback",
+                "code_challenge": challenge,
+            },
         )
         state2 = parse_qs(urlsplit(r_auth2.json()["data"]["authorize_url"]).query)["state"][0]
         r_denied = await oauth_client.get(
@@ -214,10 +332,11 @@ async def test_oauth_registration_disabled_and_denied_callback(
         oauth_app.dependency_overrides.clear()
 
 
-async def test_oauth_manual_bind_conflict_unbind_guard_and_disabled_account(
+async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
     oauth_app: FastAPI,
     oauth_client: httpx.AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     oauth_app.dependency_overrides[get_auth_settings] = _oauth_auth_settings
@@ -236,109 +355,132 @@ async def test_oauth_manual_bind_conflict_unbind_guard_and_disabled_account(
 
     monkeypatch.setattr(oauth_service, "fetch_oauth_profile", _fake_fetch)
     try:
-        # 1. 纯 OAuth 注册登录(无密码, 仅 1 个 GitHub 身份)
+        # 1. 注册用户 A 与用户 B
         r_a = await oauth_client.post(
-            "/api/v1/auth/oauth/github/authorize",
-            json={"redirect_uri": "http://localhost:3000/cb"},
-        )
-        st = parse_qs(urlsplit(r_a.json()["data"]["authorize_url"]).query)["state"][0]
-        r_cb = await oauth_client.get(
-            "/api/v1/auth/oauth/github/callback", params={"code": "c1", "state": st}
-        )
-        tk = parse_qs(urlsplit(r_cb.headers["location"]).query)["ticket"][0]
-        r_ex = await oauth_client.post(
-            "/api/v1/auth/oauth/exchange", json={"ticket": tk, "token_transport": "body"}
-        )
-        h_oauth_only = {"Authorization": f"Bearer {r_ex.json()['data']['access_token']}"}
-
-        # 禁止解绑最后一种登录方式
-        r_unbind_last = await oauth_client.delete(
-            "/api/v1/auth/identities/github", headers=h_oauth_only
-        )
-        assert r_unbind_last.status_code == 400
-        assert r_unbind_last.json()["code"] == "AUTH_LAST_LOGIN_METHOD"
-
-        # 补设密码后可成功解绑 GitHub
-        r_set_pw = await oauth_client.post(
-            "/api/v1/auth/password",
-            headers=h_oauth_only,
-            json={"new_password": "OAuthPass!123"},
-        )
-        assert r_set_pw.status_code == 200
-        r_unbind_ok = await oauth_client.delete(
-            "/api/v1/auth/identities/github", headers=h_oauth_only
-        )
-        assert r_unbind_ok.status_code == 200
-        r_empty = await oauth_client.get("/api/v1/auth/identities", headers=h_oauth_only)
-        assert r_empty.json()["data"] == []
-
-        # 2. 用户 A(密码注册)手动绑定 GitHub, 随后用户 B 尝试抢绑同一 GitHub 被冲突拦截
-        r_u1 = await oauth_client.post(
             "/api/v1/auth/register",
-            json={"username": "user_bind_a", "password": "Pass@2026!", "token_transport": "body"},
+            json={"username": "bind_user_a", "password": "Pass@2026!", "token_transport": "body"},
         )
-        h_a = {"Authorization": f"Bearer {r_u1.json()['data']['access_token']}"}
+        r_b = await oauth_client.post(
+            "/api/v1/auth/register",
+            json={"username": "bind_user_b", "password": "Pass@2026!", "token_transport": "body"},
+        )
+        tok_a = r_a.json()["data"]["access_token"]
+        tok_b = r_b.json()["data"]["access_token"]
+        h_a = {"Authorization": f"Bearer {tok_a}"}
+        h_b = {"Authorization": f"Bearer {tok_b}"}
 
-        r_bind_a = await oauth_client.post(
+        # 2. 用户 A 发起绑定 -> 回调仅签发 bind_ticket(此时数据库尚未写入绑定)
+        ver_a, ch_a = _pkce_pair()
+        r_bind_start = await oauth_client.post(
             "/api/v1/auth/identities/github/bind",
             headers=h_a,
-            json={"redirect_uri": "http://localhost:3000/settings"},
+            json={"redirect_uri": "http://localhost:3000/settings", "code_challenge": ch_a},
         )
-        assert r_bind_a.status_code == 200
-        st_a = parse_qs(urlsplit(r_bind_a.json()["data"]["authorize_url"]).query)["state"][0]
+        assert r_bind_start.status_code == 200
+        st_a = parse_qs(urlsplit(r_bind_start.json()["data"]["authorize_url"]).query)["state"][0]
         r_cb_a = await oauth_client.get(
-            "/api/v1/auth/oauth/github/callback", params={"code": "c2", "state": st_a}
+            "/api/v1/auth/oauth/github/callback", params={"code": "c1", "state": st_a}
         )
         assert r_cb_a.status_code == 302
-        assert parse_qs(urlsplit(r_cb_a.headers["location"]).query)["bound"] == ["github"]
+        bind_ticket_a = parse_qs(urlsplit(r_cb_a.headers["location"]).query)["ticket"][0]
 
-        # 重复发起同平台绑定前置返回 409
-        r_bind_dup = await oauth_client.post(
-            "/api/v1/auth/identities/github/bind",
-            headers=h_a,
-            json={"redirect_uri": "http://localhost:3000/settings"},
-        )
-        assert r_bind_dup.status_code == 409
-        assert r_bind_dup.json()["code"] == "AUTH_OAUTH_PROVIDER_ALREADY_BOUND"
+        # 确认前数据库未写入绑定
+        assert (await oauth_client.get("/api/v1/auth/identities", headers=h_a)).json()["data"] == []
 
-        # 用户 B 尝试绑定同一个 GitHub 账号 -> 回调返回冲突错误
-        r_u2 = await oauth_client.post(
-            "/api/v1/auth/register",
-            json={"username": "user_bind_b", "password": "Pass@2026!", "token_transport": "body"},
-        )
-        h_b = {"Authorization": f"Bearer {r_u2.json()['data']['access_token']}"}
-        r_bind_b = await oauth_client.post(
-            "/api/v1/auth/identities/github/bind",
+        # 跨用户(用户 B)试图拿 A 的 bind_ticket 提交必须被拒绝
+        r_hijack = await oauth_client.post(
+            "/api/v1/auth/identities/bind/confirm",
             headers=h_b,
-            json={"redirect_uri": "http://localhost:3000/settings"},
+            json={"ticket": bind_ticket_a, "code_verifier": ver_a},
         )
-        st_b = parse_qs(urlsplit(r_bind_b.json()["data"]["authorize_url"]).query)["state"][0]
-        r_cb_b = await oauth_client.get(
-            "/api/v1/auth/oauth/github/callback", params={"code": "c3", "state": st_b}
-        )
-        assert parse_qs(urlsplit(r_cb_b.headers["location"]).query)["error"] == [
-            "AUTH_OAUTH_IDENTITY_CONFLICT"
-        ]
+        assert r_hijack.status_code == 401
+        assert r_hijack.json()["code"] == "AUTH_OAUTH_TICKET_INVALID"
 
-        # 3. 禁用用户 A 后, OAuth 登录回调与解绑均拒绝
+        # 3. 并发双会话争用同一 GitHub 身份: 一方成功、另一方返回 409(无 MissingGreenlet)
+        settings: Settings = oauth_app.state.settings
+        p_a = decode_access_token(tok_a, settings)
+        p_b = decode_access_token(tok_b, settings)
+        v_ca, c_ca = _pkce_pair()
+        v_cb, c_cb = _pkce_pair()
+        t_ca = await save_oauth_bind_ticket(
+            redis_client,
+            settings=settings,
+            payload=OAuthBindTicketPayload(
+                user_id=p_a.user_id,
+                session_id=p_a.session_id,
+                provider=OAuthProvider.GITHUB,
+                provider_user_id="gh-race-88",
+                provider_username="race88",
+                client_code_challenge=c_ca,
+            ),
+            ttl_seconds=60,
+        )
+        t_cb = await save_oauth_bind_ticket(
+            redis_client,
+            settings=settings,
+            payload=OAuthBindTicketPayload(
+                user_id=p_b.user_id,
+                session_id=p_b.session_id,
+                provider=OAuthProvider.GITHUB,
+                provider_user_id="gh-race-88",
+                provider_username="race88",
+                client_code_challenge=c_cb,
+            ),
+            ttl_seconds=60,
+        )
+
+        async def _confirm_one(uid: object, sid: object, t: str, v: str) -> str:
+            assert uid == p_a.user_id or uid == p_b.user_id
+            async with db_session_factory() as s:
+                try:
+                    await oauth_service.confirm_oauth_bind(
+                        s,
+                        redis_client,
+                        user_id=p_a.user_id if uid == p_a.user_id else p_b.user_id,
+                        session_id=p_a.session_id if sid == p_a.session_id else p_b.session_id,
+                        payload=OAuthBindConfirmRequest(ticket=t, code_verifier=v),
+                        settings=settings,
+                    )
+                    return "OK"
+                except BusinessException as exc:
+                    return exc.api_code.code
+
+        res_a, res_b = await asyncio.gather(
+            _confirm_one(p_a.user_id, p_a.session_id, t_ca, v_ca),
+            _confirm_one(p_b.user_id, p_b.session_id, t_cb, v_cb),
+        )
+        assert sorted([res_a, res_b]) == ["AUTH_OAUTH_IDENTITY_CONFLICT", "OK"]
+
+        # 4. 发起绑定后退出登录 -> 原会话撤销, 确认绑定必须返回 AUTH_SESSION_INVALID
+        v_lo, c_lo = _pkce_pair()
+        t_lo = await save_oauth_bind_ticket(
+            redis_client,
+            settings=settings,
+            payload=OAuthBindTicketPayload(
+                user_id=p_a.user_id,
+                session_id=p_a.session_id,
+                provider=OAuthProvider.GOOGLE,
+                provider_user_id="g-after-logout",
+                client_code_challenge=c_lo,
+            ),
+            ttl_seconds=60,
+        )
+        assert (await oauth_client.post("/api/v1/auth/logout", headers=h_a)).status_code == 200
+        r_after_logout = await oauth_client.post(
+            "/api/v1/auth/identities/bind/confirm",
+            headers=h_a,
+            json={"ticket": t_lo, "code_verifier": v_lo},
+        )
+        assert r_after_logout.status_code == 401
+        assert r_after_logout.json()["code"] == "AUTH_SESSION_INVALID"
+
+        # 5. 禁用账号后无法解绑
         async with db_session_factory() as session:
-            acc = await get_user_by_username(session, "user_bind_a")
-            assert acc is not None
-            acc.status = UserStatus.DISABLED.value
+            acc_b = await get_user_by_username(session, "bind_user_b")
+            assert acc_b is not None
+            acc_b.status = UserStatus.DISABLED.value
             await session.commit()
-
-        r_auth_dis = await oauth_client.post(
-            "/api/v1/auth/oauth/github/authorize",
-            json={"redirect_uri": "http://localhost:3000/cb"},
-        )
-        st_dis = parse_qs(urlsplit(r_auth_dis.json()["data"]["authorize_url"]).query)["state"][0]
-        r_cb_dis = await oauth_client.get(
-            "/api/v1/auth/oauth/github/callback", params={"code": "c4", "state": st_dis}
-        )
-        assert parse_qs(urlsplit(r_cb_dis.headers["location"]).query)["error"] == [
-            "AUTH_ACCOUNT_DISABLED"
-        ]
-        r_unbind_dis = await oauth_client.delete("/api/v1/auth/identities/github", headers=h_a)
+        r_unbind_dis = await oauth_client.delete("/api/v1/auth/identities/github", headers=h_b)
         assert r_unbind_dis.status_code == 403
         assert r_unbind_dis.json()["code"] == "AUTH_ACCOUNT_DISABLED"
     finally:

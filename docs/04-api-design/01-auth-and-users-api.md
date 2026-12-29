@@ -423,7 +423,7 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 
 ## POST /api/v1/auth/oauth/{provider}/authorize
 
-发起 Google 或 GitHub OAuth2 PKCE 登录授权，写入 5 分钟有效 Redis `state` 并返回跳转链接。
+发起 Google 或 GitHub OAuth2 PKCE 登录授权，写入 5 分钟有效 Redis `state`（绑定客户端 PKCE 挑战码）并返回跳转链接。
 
 **请求参数**
 
@@ -431,6 +431,7 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 | --- | --- | --- | --- | --- |
 | provider | string | path | ✅ | 第三方平台（`google`: Google，`github`: GitHub） |
 | redirect_uri | string | body | ✅ | 授权完成后的端上回调地址，须命中 Web 白名单、Android 自定义 Scheme 或 RFC 8252 桌面 Loopback |
+| code_challenge | string | body | ✅ | 客户端生成的 S256 PKCE `code_challenge`（43-128 位 URL 安全 Base64 字符） |
 
 **响应示例**
 
@@ -478,25 +479,26 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 }
 ```
 
-> 正常及可信 `state` 下的业务错误均返回 `302 Found` 重定向至端上 `redirect_uri`，分别附带 `?ticket=<60s一次性凭据>`（登录成功）、`?bound=<provider>`（绑定成功）或 `?error=<ApiCode.code>`（业务失败，如 `AUTH_OAUTH_DENIED`、`AUTH_REGISTRATION_DISABLED`、`AUTH_ACCOUNT_DISABLED`、`AUTH_OAUTH_IDENTITY_CONFLICT`、`AUTH_OAUTH_PROVIDER_ALREADY_BOUND`、`AUTH_OAUTH_EXCHANGE_FAILED`）。
+> 正常及可信 `state` 下的业务错误均返回 `302 Found` 重定向至端上 `redirect_uri`，分别附带 `?ticket=<60s一次性凭据>`（登录或待确认绑定，两者在 Redis 命名空间严格隔离）或 `?error=<ApiCode.code>`（业务失败，如 `AUTH_OAUTH_DENIED`、`AUTH_REGISTRATION_DISABLED`、`AUTH_ACCOUNT_DISABLED`、`AUTH_OAUTH_EXCHANGE_FAILED`）。绑定模式不在无鉴权回调中写库，须由发起端持 `Bearer` 与 `code_verifier` 调用确认接口落库。
 
 **业务码**
 
 | 状态码 | 业务码 |
 | --- | --- |
-| 302 | `REDIRECT`（携带 `ticket`、`bound` 或 `error` 查询参数） |
+| 302 | `REDIRECT`（携带 `ticket` 或 `error` 查询参数） |
 | 401 | `AUTH_OAUTH_STATE_INVALID` |
 | 503 | `SERVICE_UNAVAILABLE` |
 
 ## POST /api/v1/auth/oauth/exchange
 
-原子消费 60 秒一次性 `ticket`，按 `token_transport` 创建登录会话并返回标准令牌响应。
+原子消费 60 秒一次性登录 `ticket`，校验客户端 PKCE `code_verifier` 及对应身份绑定仍归属当前账号后，按 `token_transport` 创建登录会话并返回标准令牌响应。
 
 **请求参数**
 
 | 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
 | --- | --- | --- | --- | --- |
-| ticket | string | body | ✅ | OAuth 回调重定向附带的一次性换票凭据 |
+| ticket | string | body | ✅ | OAuth 登录回调重定向附带的一次性换票凭据 |
+| code_verifier | string | body | ✅ | 与发起授权时 `code_challenge` 匹配的客户端 PKCE `code_verifier`（43-128 位） |
 | token_transport | string | body | ❌ | 刷新令牌载体，默认 `body`（`cookie`: 下发 HttpOnly Cookie 且响应体 `refresh_token` 为 `null`，`body`: 响应体返回） |
 
 **响应示例**
@@ -575,7 +577,7 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 
 ## POST /api/v1/auth/identities/{provider}/bind
 
-已登录用户发起手动绑定 Google 或 GitHub 身份，前置校验账号活跃态与未重复绑定后返回授权链接。
+已登录用户发起手动绑定 Google 或 GitHub 身份，前置校验账号活跃态与未重复绑定，记录原会话与客户端 PKCE 挑战码后返回授权链接。
 
 **请求参数**
 
@@ -584,6 +586,7 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 | Authorization | string | header | ✅ | `Bearer <access_token>` |
 | provider | string | path | ✅ | 第三方平台（`google`: Google，`github`: GitHub） |
 | redirect_uri | string | body | ✅ | 绑定完成后跳回的端上回调地址（须在白名单内） |
+| code_challenge | string | body | ✅ | 客户端生成的 S256 PKCE `code_challenge`（43-128 位 URL 安全 Base64 字符） |
 
 **响应示例**
 
@@ -610,6 +613,49 @@ C 端普通用户与 B 端管理员共用同一用户名密码登录入口，按
 | 422 | `VALIDATION_ERROR` |
 | 429 | `TOO_MANY_REQUESTS` |
 | 503 | `AUTH_OAUTH_PROVIDER_NOT_CONFIGURED` |
+| 503 | `SERVICE_UNAVAILABLE` |
+
+## POST /api/v1/auth/identities/bind/confirm
+
+由发起绑定的已登录客户端携带 `Bearer`、回调一次性 `ticket` 与客户端 PKCE `code_verifier` 完成绑定落库（校验原用户、原会话仍有效及无身份冲突）。
+
+**请求参数**
+
+| 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
+| --- | --- | --- | --- | --- |
+| Authorization | string | header | ✅ | `Bearer <access_token>`（须与发起绑定时的用户与会话一致） |
+| ticket | string | body | ✅ | 绑定回调重定向附带的一次性凭据 |
+| code_verifier | string | body | ✅ | 与发起绑定时 `code_challenge` 匹配的客户端 PKCE `code_verifier`（43-128 位） |
+
+**响应示例**
+
+```json
+{
+  "code": "SUCCESS",
+  "message": "响应成功",
+  "data": {
+    "provider": "github",
+    "provider_username": "dev42",
+    "provider_email": "dev@example.com",
+    "created_at": "2026-12-29T06:25:00Z"
+  }
+}
+```
+
+**业务码**
+
+| 状态码 | 业务码 |
+| --- | --- |
+| 200 | `SUCCESS` |
+| 401 | `UNAUTHORIZED` |
+| 401 | `AUTH_OAUTH_TICKET_INVALID` |
+| 401 | `AUTH_SESSION_INVALID` |
+| 403 | `AUTH_ACCOUNT_DISABLED` |
+| 404 | `USER_NOT_FOUND` |
+| 409 | `AUTH_OAUTH_PROVIDER_ALREADY_BOUND` |
+| 409 | `AUTH_OAUTH_IDENTITY_CONFLICT` |
+| 422 | `VALIDATION_ERROR` |
+| 429 | `TOO_MANY_REQUESTS` |
 | 503 | `SERVICE_UNAVAILABLE` |
 
 ## DELETE /api/v1/auth/identities/{provider}
