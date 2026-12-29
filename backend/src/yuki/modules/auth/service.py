@@ -73,7 +73,7 @@ def _build_token_response(
     return AuthIssueResult(response=response, raw_refresh_token=refresh_token)
 
 
-async def _issue_new_session(
+async def issue_new_session(
     session: AsyncSession,
     *,
     account: UserAccount,
@@ -148,7 +148,7 @@ async def register_account(
             role=Role.USER,
             status=UserStatus.ACTIVE,
         )
-        result = await _issue_new_session(
+        result = await issue_new_session(
             session,
             account=account,
             transport=payload.token_transport,
@@ -190,7 +190,7 @@ async def login_with_password(
     if locked.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
 
-    result = await _issue_new_session(
+    result = await issue_new_session(
         session,
         account=locked,
         transport=payload.token_transport,
