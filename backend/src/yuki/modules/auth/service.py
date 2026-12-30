@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+from redis.asyncio import Redis
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid_utils import uuid7
@@ -20,7 +21,8 @@ from yuki.core.security import (
     verify_password_async,
 )
 from yuki.modules.auth.config import AuthSettings
-from yuki.modules.auth.constants import AuthApiCode
+from yuki.modules.auth.constants import AuthApiCode, EmailCodePurpose
+from yuki.modules.auth.email_code_store import normalize_email, verify_and_consume_email_code
 from yuki.modules.auth.repository import (
     create_auth_session,
     get_session_by_id_for_update,
@@ -36,15 +38,24 @@ from yuki.modules.auth.schemas import (
     RegisterRequest,
     SessionItemResponse,
 )
+from yuki.modules.auth.username_gen import (
+    USERNAME_GENERATION_RETRIES,
+    build_base_username,
+    with_random_suffix,
+)
 from yuki.modules.users.constants import UserApiCode, UserStatus
 from yuki.modules.users.models import UserAccount
 from yuki.modules.users.repository import (
     create_user_account,
+    get_user_by_email,
     get_user_by_id,
     get_user_by_id_for_update,
-    get_user_by_username,
+    get_user_by_identifier,
 )
 from yuki.modules.users.schemas import UserProfileResponse
+
+_CONSTRAINT_LOWER_EMAIL = "uq_user_accounts_lower_email"
+_CONSTRAINT_LOWER_USERNAME = "uq_user_accounts_lower_username"
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +128,7 @@ async def issue_new_session(
 
 async def register_account(
     session: AsyncSession,
+    redis_client: Redis,
     *,
     payload: RegisterRequest,
     settings: Settings,
@@ -124,44 +136,66 @@ async def register_account(
     ip_address: str | None,
     user_agent: str | None,
 ) -> AuthIssueResult:
-    """注册普通用户账号并直接签发登录会话"""
+    """校验邮箱验证码后注册普通用户账号(自动生成唯一用户名)并直接签发登录会话"""
     if not auth_settings.auth_registration_enabled:
         raise BusinessException(AuthApiCode.AUTH_REGISTRATION_DISABLED)
 
-    existing = await get_user_by_username(session, payload.username)
-    if existing is not None:
-        raise BusinessException(AuthApiCode.AUTH_USERNAME_TAKEN)
-
-    # 先结束只读查询事务并在工作线程执行 Argon2, 避免耗时计算占用事务与事件循环
+    normalized_email = normalize_email(str(payload.email))
+    existing = await get_user_by_email(session, normalized_email)
     await session.rollback()
+    if existing is not None:
+        raise BusinessException(AuthApiCode.AUTH_EMAIL_TAKEN)
+
+    verified = await verify_and_consume_email_code(
+        redis_client,
+        settings=settings,
+        purpose=EmailCodePurpose.REGISTER,
+        email=normalized_email,
+        code=payload.code,
+        max_attempts=auth_settings.auth_email_code_max_attempts,
+    )
+    if not verified:
+        raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
+
     password_hash = await hash_password_async(payload.password)
+    base_username = build_base_username(email=normalized_email)
+    display_name = payload.display_name or base_username
 
-    display_name = payload.display_name or payload.username
-    try:
-        account = await create_user_account(
-            session,
-            username=payload.username,
-            display_name=display_name,
-            email=str(payload.email) if payload.email is not None else None,
-            password_hash=password_hash,
-            account_type=AccountType.USER,
-            role=Role.USER,
-            status=UserStatus.ACTIVE,
-        )
-        result = await issue_new_session(
-            session,
-            account=account,
-            transport=payload.token_transport,
-            settings=settings,
-            ip_address=ip_address,
-            user_agent=user_agent,
-        )
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise BusinessException(AuthApiCode.AUTH_USERNAME_TAKEN, cause=exc) from exc
+    for attempt in range(USERNAME_GENERATION_RETRIES):
+        candidate = base_username if attempt == 0 else with_random_suffix(base_username)
+        now = datetime.now(UTC)
+        try:
+            account = await create_user_account(
+                session,
+                username=candidate,
+                display_name=display_name,
+                email=normalized_email,
+                email_verified_at=now,
+                password_hash=password_hash,
+                account_type=AccountType.USER,
+                role=Role.USER,
+                status=UserStatus.ACTIVE,
+            )
+            result = await issue_new_session(
+                session,
+                account=account,
+                transport=payload.token_transport,
+                settings=settings,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            await session.commit()
+            return result
+        except IntegrityError as exc:
+            await session.rollback()
+            err_text = str(exc.orig or exc)
+            if _CONSTRAINT_LOWER_EMAIL in err_text:
+                raise BusinessException(AuthApiCode.AUTH_EMAIL_TAKEN, cause=exc) from exc
+            if _CONSTRAINT_LOWER_USERNAME in err_text:
+                continue
+            raise
 
-    return result
+    raise BusinessException(AuthApiCode.AUTH_USERNAME_TAKEN)
 
 
 async def login_with_password(
@@ -172,8 +206,8 @@ async def login_with_password(
     ip_address: str | None,
     user_agent: str | None,
 ) -> AuthIssueResult:
-    """校验用户名与密码并创建新会话(锁外验密, 短事务行锁复检哈希与状态防与改密竞争)"""
-    account = await get_user_by_username(session, payload.username)
+    """校验邮箱或用户名与密码并创建新会话(锁外验密, 短事务行锁复检哈希与状态防与改密竞争)"""
+    account = await get_user_by_identifier(session, payload.identifier)
     if account is None or account.password_hash is None:
         raise BusinessException(AuthApiCode.AUTH_INVALID_CREDENTIALS)
 
