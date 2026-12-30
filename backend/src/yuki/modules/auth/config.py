@@ -26,8 +26,16 @@ class AuthSettings(BaseSettings):
     auth_register_rate_limit: str = "5/minute"
     auth_refresh_rate_limit: str = "30/minute"
     auth_password_rate_limit: str = "10/minute"
+    auth_email_code_rate_limit: str = "10/minute"
+    auth_password_reset_rate_limit: str = "10/minute"
+    auth_email_change_rate_limit: str = "10/minute"
     auth_oauth_authorize_rate_limit: str = "20/minute"
     auth_oauth_exchange_rate_limit: str = "20/minute"
+
+    # 邮箱验证码生命周期与防爆破限制
+    auth_email_code_ttl_seconds: int = Field(default=600, ge=60, le=1800)
+    auth_email_code_cooldown_seconds: int = Field(default=60, ge=10, le=300)
+    auth_email_code_max_attempts: int = Field(default=5, ge=1, le=20)
 
     # Google / GitHub OAuth 凭据
     google_client_id: str = ""
