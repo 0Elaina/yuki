@@ -43,6 +43,7 @@ class OAuthUserProfile:
     username: str | None
     display_name: str | None
     avatar_url: str | None
+    email_verified: bool = False
 
 
 _PROVIDER_SPECS: dict[OAuthProvider, _ProviderSpec] = {
@@ -252,6 +253,7 @@ async def fetch_oauth_profile(
                 if not raw_sub:
                     raise BusinessException(AuthApiCode.AUTH_OAUTH_EXCHANGE_FAILED)
                 email = data.get("email") if isinstance(data.get("email"), str) else None
+                email_verified = bool(email and data.get("email_verified") is True)
                 name = data.get("name") if isinstance(data.get("name"), str) else None
                 return OAuthUserProfile(
                     provider=provider,
@@ -260,6 +262,7 @@ async def fetch_oauth_profile(
                     username=None,
                     display_name=name,
                     avatar_url=_sanitize_avatar_url(data.get("picture")),
+                    email_verified=email_verified,
                 )
 
             raw_id = data.get("id")
@@ -267,9 +270,9 @@ async def fetch_oauth_profile(
                 raise BusinessException(AuthApiCode.AUTH_OAUTH_EXCHANGE_FAILED)
             login = data.get("login") if isinstance(data.get("login"), str) else None
             name = data.get("name") if isinstance(data.get("name"), str) else None
-            email = data.get("email") if isinstance(data.get("email"), str) else None
-            if email is None:
-                email = await _fetch_github_primary_email(client)
+            public_email = data.get("email") if isinstance(data.get("email"), str) else None
+            verified_primary_email = await _fetch_github_primary_email(client)
+            email = verified_primary_email or public_email
             return OAuthUserProfile(
                 provider=provider,
                 provider_user_id=str(raw_id),
@@ -277,6 +280,7 @@ async def fetch_oauth_profile(
                 username=login,
                 display_name=name or login,
                 avatar_url=_sanitize_avatar_url(data.get("avatar_url")),
+                email_verified=verified_primary_email is not None,
             )
     except BusinessException:
         raise
