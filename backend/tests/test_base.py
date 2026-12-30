@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID, uuid4
 
@@ -32,6 +32,14 @@ from yuki.common.response import ApiResponse
 from yuki.common.schemas import BaseSchema
 from yuki.core.config import AppEnv, MailProvider, Settings
 from yuki.core.logging import _format_sanitized_message, setup_logging
+from yuki.core.mail import (
+    ConsoleEmailSender,
+    EmailMessage,
+    MailDeliveryError,
+    ResendEmailSender,
+    SmtpEmailSender,
+    create_email_sender,
+)
 from yuki.core.net import UnsafeUrlError, create_http_client, validate_outbound_url
 from yuki.core.rate_limit import create_rate_limiter
 from yuki.core.security import (
@@ -462,3 +470,69 @@ async def test_ssrf_validation_and_transport_connect_enforcement() -> None:
             await client.get("https://127.0.0.1:8000/health")
         with pytest.raises(UnsafeUrlError):
             await client.get("https://169.254.169.254/latest/meta-data")
+
+
+async def test_mail_senders_console_smtp_and_resend() -> None:
+    msg = EmailMessage(
+        to="user@example.com",
+        subject="Yuki 验证码",
+        text_body="您的验证码是 123456",
+    )
+
+    console_sender = create_email_sender(_test_settings())
+    assert isinstance(console_sender, ConsoleEmailSender)
+    await console_sender.send(msg)
+
+    smtp_settings = Settings(
+        app_env=AppEnv.TESTING,
+        mail_provider=MailProvider.SMTP,
+        mail_from_email="noreply@yuki.example.com",
+        mail_from_name="Yuki",
+        smtp_host="smtp.example.com",
+        smtp_port=587,
+        smtp_username="mailer",
+        smtp_password=SecretStr("secret"),
+    )
+    smtp_sender = create_email_sender(smtp_settings)
+    assert isinstance(smtp_sender, SmtpEmailSender)
+    with patch("yuki.core.mail.aiosmtplib.send", new_callable=AsyncMock) as mock_smtp:
+        await smtp_sender.send(msg)
+        mock_smtp.assert_awaited_once()
+        sent_mime = mock_smtp.call_args.args[0]
+        assert sent_mime["To"] == "user@example.com"
+        assert sent_mime["Subject"] == "Yuki 验证码"
+        assert mock_smtp.call_args.kwargs["hostname"] == "smtp.example.com"
+
+    with (
+        patch("yuki.core.mail.aiosmtplib.send", side_effect=OSError("connect failed")),
+        pytest.raises(MailDeliveryError),
+    ):
+        await smtp_sender.send(msg)
+
+    captured_auth: list[str] = []
+
+    def _resend_handler(request: httpx.Request) -> httpx.Response:
+        captured_auth.append(request.headers.get("authorization", ""))
+        return httpx.Response(200, json={"id": "email_123"})
+
+    resend_sender = ResendEmailSender(
+        from_name="Yuki",
+        from_email="noreply@yuki.example.com",
+        api_key="re_live_secret",
+        base_url="https://api.resend.com",
+        timeout=5.0,
+        transport=httpx.MockTransport(_resend_handler),
+    )
+    await resend_sender.send(msg)
+    assert captured_auth == ["Bearer re_live_secret"]
+
+    failing_resend = ResendEmailSender(
+        from_name="Yuki",
+        from_email="noreply@yuki.example.com",
+        api_key="re_live_secret",
+        base_url="https://api.resend.com",
+        timeout=5.0,
+        transport=httpx.MockTransport(lambda _: httpx.Response(502, text="bad gateway")),
+    )
+    with pytest.raises(MailDeliveryError):
+        await failing_resend.send(msg)

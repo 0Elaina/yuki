@@ -10,6 +10,7 @@ from yuki.core.config import Settings, get_settings
 from yuki.core.database import create_engine, create_session_factory
 from yuki.core.exceptions import register_exception_handlers
 from yuki.core.logging import setup_logging
+from yuki.core.mail import create_email_sender
 from yuki.core.rate_limit import create_rate_limiter
 from yuki.core.redis import create_redis_client
 from yuki.core.storage import create_storage
@@ -33,6 +34,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.redis = redis_client
         app.state.rate_limiter = create_rate_limiter(resolved_settings)
         app.state.storage = create_storage(resolved_settings)
+        app.state.mail_sender = create_email_sender(resolved_settings)
 
         broker_started = False
         if not resolved_settings.is_testing and not broker.is_worker_process:
