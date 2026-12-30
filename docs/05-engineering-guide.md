@@ -52,6 +52,7 @@
 | 数据库 | `DATABASE_URL` | 指向本地共享 PostgreSQL 的 `yuki` 专用数据库（`postgresql+asyncpg://...`） |
 | Redis | `REDIS_URL`、`REDIS_KEY_PREFIX` | 指向本地共享 Redis 专用 DB，同时供限流、OAuth 临时状态与 Taskiq 使用 |
 | JWT 与加密 | `JWT_SECRET_KEY`、`JWT_ACCESS_TTL_MINUTES`、`JWT_REFRESH_TTL_DAYS`、`BYOK_ENCRYPTION_KEY` | Access/Refresh JWT 签名密钥与 BYOK 托管密钥的 AES-GCM 主密钥（独立密钥，不可混用） |
+| 邮件发送 | `MAIL_PROVIDER`、`MAIL_FROM_EMAIL`、`MAIL_FROM_NAME`、`SMTP_HOST`/`PORT`/`USERNAME`/`PASSWORD`、`RESEND_API_KEY` | 开发默认 `console` 打日志；生产须配置 `smtp` 或 `resend` 通道及对应发信凭据 |
 | OAuth | `GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET`、`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`OAUTH_ALLOWED_REDIRECT_SCHEMES` | Google Cloud Console 与 GitHub OAuth Apps 申请；限制允许回调的桌面/移动端 Scheme |
 | RustFS（S3） | `S3_ENDPOINT_URL`、`S3_PUBLIC_ENDPOINT_URL`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_PUBLIC_BUCKET`、`S3_PRIVATE_BUCKET`、`S3_REGION` | 区分内网端点与面向客户端签发预签名 URL 的外部可访问端点，以及公开/私有两桶名称 |
 | 初始管理员 | `uv run python -m yuki.cli create-admin` | 首次初始化空库后通过 CLI 幂等创建首位 `admin` 账号，不提供公网接口且拒绝覆写同名账号 |

@@ -11,7 +11,8 @@
 | id | UUID | PK, NOT NULL | 主账号 ID（应用层 UUIDv7） |
 | username | VARCHAR(64) | NOT NULL | 登录用户名（3-32 位英文字母、数字与常见半角符号，保留展示大小写） |
 | display_name | VARCHAR(128) | NOT NULL | 展示名称 |
-| email | VARCHAR(320) | NULL | 可选联系邮箱（不设唯一约束，不用于登录） |
+| email | VARCHAR(320) | NULL | 登录邮箱（小写归一化存储，非空时按 `lower(email)` 全局唯一，纯 OAuth 无已验证邮箱或未配邮箱的管理员可为空） |
+| email_verified_at | TIMESTAMPTZ | NULL | 邮箱验证时间（UTC，空表示尚未绑定已验证邮箱） |
 | avatar_url | VARCHAR(512) | NULL | 头像访问地址 |
 | password_hash | VARCHAR(255) | NULL | Argon2 密码哈希（纯 OAuth 账号可为空） |
 | account_type | VARCHAR(32) | NOT NULL | 账号类型（`user`: C 端普通账号，`admin`: B 端管理账号） |
@@ -25,7 +26,8 @@
 
 | 索引名 | 类型 | 字段 | 理由（必须说明具体查询场景） |
 | --- | --- | --- | --- |
-| uq_user_accounts_lower_username | 唯一函数索引 | `lower(username)` | 注册判重、CLI 创建管理员查重与登录时忽略大小写精确查询用户名 |
+| uq_user_accounts_lower_username | 唯一函数索引 | `lower(username)` | 自动生成用户名防冲突、CLI 创建管理员查重与按用户名忽略大小写登录查询 |
+| uq_user_accounts_lower_email | 部分唯一函数索引 | `lower(email) WHERE email IS NOT NULL` | 邮箱注册/换绑/OAuth 建号判重、按邮箱登录及找回密码查询 |
 | ix_user_accounts_status | 普通索引 | `status` | 后续管理后台按账号状态筛选用户列表 |
 
 **关系**
@@ -43,6 +45,7 @@ CREATE TABLE user_accounts (
     username VARCHAR(64) NOT NULL,
     display_name VARCHAR(128) NOT NULL,
     email VARCHAR(320),
+    email_verified_at TIMESTAMPTZ,
     avatar_url VARCHAR(512),
     password_hash VARCHAR(255),
     account_type VARCHAR(32) NOT NULL,
@@ -55,13 +58,15 @@ CREATE TABLE user_accounts (
 );
 
 CREATE UNIQUE INDEX uq_user_accounts_lower_username ON user_accounts (lower(username));
+CREATE UNIQUE INDEX uq_user_accounts_lower_email ON user_accounts (lower(email)) WHERE email IS NOT NULL;
 CREATE INDEX ix_user_accounts_status ON user_accounts (status);
 
 COMMENT ON TABLE user_accounts IS '用户主账号表';
 COMMENT ON COLUMN user_accounts.id IS '主账号 ID';
 COMMENT ON COLUMN user_accounts.username IS '登录用户名';
 COMMENT ON COLUMN user_accounts.display_name IS '展示名称';
-COMMENT ON COLUMN user_accounts.email IS '联系邮箱';
+COMMENT ON COLUMN user_accounts.email IS '登录邮箱';
+COMMENT ON COLUMN user_accounts.email_verified_at IS '邮箱验证时间';
 COMMENT ON COLUMN user_accounts.avatar_url IS '头像地址';
 COMMENT ON COLUMN user_accounts.password_hash IS '密码哈希';
 COMMENT ON COLUMN user_accounts.account_type IS '账号类型';
