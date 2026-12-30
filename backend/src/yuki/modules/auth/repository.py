@@ -40,8 +40,13 @@ async def get_session_by_id_for_update(
     session: AsyncSession,
     session_id: UUID,
 ) -> AuthSession | None:
-    """加行锁读取指定会话记录(用于刷新令牌原子轮换)"""
-    stmt = select(AuthSession).where(AuthSession.id == session_id).with_for_update()
+    """加行锁并强制回读最新已提交会话记录(用于刷新轮换、绑定确认与改密串行化)"""
+    stmt = (
+        select(AuthSession)
+        .where(AuthSession.id == session_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 

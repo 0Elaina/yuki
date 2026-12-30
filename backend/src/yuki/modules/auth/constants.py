@@ -21,6 +21,13 @@ class OAuthProvider(StrEnum):
     GITHUB = "github"
 
 
+class OAuthMode(StrEnum):
+    """OAuth 流程模式"""
+
+    LOGIN = "login"
+    BIND = "bind"
+
+
 class AuthApiCode:
     """认证模块业务码"""
 
@@ -68,4 +75,54 @@ class AuthApiCode:
         HTTPStatus.BAD_REQUEST,
         "AUTH_PASSWORD_UNCHANGED",
         "新密码不能与当前密码相同",
+    )
+    AUTH_OAUTH_PROVIDER_NOT_CONFIGURED = ApiCode(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "AUTH_OAUTH_PROVIDER_NOT_CONFIGURED",
+        "当前未启用该第三方登录方式",
+    )
+    AUTH_OAUTH_REDIRECT_URI_INVALID = ApiCode(
+        HTTPStatus.BAD_REQUEST,
+        "AUTH_OAUTH_REDIRECT_URI_INVALID",
+        "回调重定向地址不在允许范围内",
+    )
+    AUTH_OAUTH_STATE_INVALID = ApiCode(
+        HTTPStatus.UNAUTHORIZED,
+        "AUTH_OAUTH_STATE_INVALID",
+        "OAuth 状态已失效或已使用, 请重新发起授权",
+    )
+    AUTH_OAUTH_TICKET_INVALID = ApiCode(
+        HTTPStatus.UNAUTHORIZED,
+        "AUTH_OAUTH_TICKET_INVALID",
+        "OAuth 换票凭据无效或已过期",
+    )
+    AUTH_OAUTH_DENIED = ApiCode(
+        HTTPStatus.BAD_REQUEST,
+        "AUTH_OAUTH_DENIED",
+        "已取消第三方授权",
+    )
+    AUTH_OAUTH_EXCHANGE_FAILED = ApiCode(
+        HTTPStatus.BAD_GATEWAY,
+        "AUTH_OAUTH_EXCHANGE_FAILED",
+        "第三方身份认证响应异常, 请稍后重试",
+    )
+    AUTH_OAUTH_PROVIDER_ALREADY_BOUND = ApiCode(
+        HTTPStatus.CONFLICT,
+        "AUTH_OAUTH_PROVIDER_ALREADY_BOUND",
+        "当前账号已绑定该第三方平台",
+    )
+    AUTH_OAUTH_IDENTITY_CONFLICT = ApiCode(
+        HTTPStatus.CONFLICT,
+        "AUTH_OAUTH_IDENTITY_CONFLICT",
+        "该第三方账号已绑定到其他用户",
+    )
+    AUTH_IDENTITY_NOT_FOUND = ApiCode(
+        HTTPStatus.NOT_FOUND,
+        "AUTH_IDENTITY_NOT_FOUND",
+        "未绑定该第三方身份",
+    )
+    AUTH_LAST_LOGIN_METHOD = ApiCode(
+        HTTPStatus.BAD_REQUEST,
+        "AUTH_LAST_LOGIN_METHOD",
+        "至少须保留一种可用登录方式, 请先设置密码或绑定其他平台",
     )

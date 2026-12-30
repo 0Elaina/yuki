@@ -10,6 +10,7 @@ from limits import parse
 from limits.aio.storage import MemoryStorage
 from limits.aio.strategies import MovingWindowRateLimiter
 from pydantic import SecretStr
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -17,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from yuki.core.config import AppEnv, Settings
 from yuki.core.database import Base, create_engine, create_session_factory
 from yuki.core.rate_limit import RateLimitDecision
+from yuki.core.redis import create_redis_client
 from yuki.main import create_app
 from yuki.modules.auth import models as _auth_models  # noqa: F401
 from yuki.modules.users import models as _users_models  # noqa: F401
@@ -47,6 +49,13 @@ class MemoryRateLimiter:
 
 def _resolve_test_db_url() -> str | None:
     return os.environ.get("TEST_DATABASE_URL")
+
+
+def _resolve_test_redis_url() -> str | None:
+    return os.environ.get("TEST_REDIS_URL")
+
+
+_TEST_REDIS_PREFIX = "yuki_test:"
 
 
 @pytest.fixture
@@ -109,5 +118,62 @@ async def pg_client(pg_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=pg_app),
         base_url="http://test",
+    ) as client:
+        yield client
+
+
+@pytest.fixture
+async def redis_client() -> AsyncIterator[Redis]:
+    url = _resolve_test_redis_url()
+    if not url:
+        pytest.skip("未配置 TEST_REDIS_URL, 跳过 Redis 集成测试")
+
+    settings = Settings(
+        app_env=AppEnv.TESTING,
+        log_to_file=False,
+        redis_url=url,
+        redis_key_prefix=_TEST_REDIS_PREFIX,
+    )
+    client = create_redis_client(settings)
+    try:
+        yield client
+    finally:
+        keys = [k async for k in client.scan_iter(match=f"{_TEST_REDIS_PREFIX}*")]
+        if keys:
+            await client.delete(*keys)
+        await client.aclose()
+
+
+@pytest.fixture
+def oauth_app(
+    db_engine: AsyncEngine,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+) -> FastAPI:
+    db_url = _resolve_test_db_url()
+    redis_url = _resolve_test_redis_url()
+    assert db_url is not None and redis_url is not None
+    settings = Settings(
+        app_env=AppEnv.TESTING,
+        log_to_file=False,
+        database_url=db_url,
+        redis_url=redis_url,
+        redis_key_prefix=_TEST_REDIS_PREFIX,
+        jwt_secret_key=SecretStr("integration-test-jwt-secret-key-0123456789"),
+    )
+    app = create_app(settings)
+    app.state.db_engine = db_engine
+    app.state.session_factory = db_session_factory
+    app.state.redis = redis_client
+    app.state.rate_limiter = MemoryRateLimiter()
+    return app
+
+
+@pytest.fixture
+async def oauth_client(oauth_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=oauth_app),
+        base_url="http://test",
+        follow_redirects=False,
     ) as client:
         yield client
