@@ -213,9 +213,7 @@ async def _resolve_or_create_oauth_account(
         fallback_prefix=profile.provider.value,
     )
     for attempt in range(USERNAME_GENERATION_RETRIES):
-        candidate_username = (
-            base_username if attempt == 0 else with_random_suffix(base_username)
-        )
+        candidate_username = base_username if attempt == 0 else with_random_suffix(base_username)
         display_name = (profile.display_name or candidate_username).strip()[
             :DISPLAY_NAME_MAX_LENGTH
         ]

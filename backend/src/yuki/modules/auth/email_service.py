@@ -171,11 +171,7 @@ async def reset_password_by_email(
         raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
 
     locked = await get_user_by_id_for_update(session, account.id)
-    if (
-        locked is None
-        or locked.email is None
-        or normalize_email(locked.email) != normalized
-    ):
+    if locked is None or locked.email is None or normalize_email(locked.email) != normalized:
         raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
     if locked.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
