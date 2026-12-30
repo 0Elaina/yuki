@@ -478,15 +478,23 @@ async def unbind_oauth_identity(
     session: AsyncSession,
     *,
     user_id: UUID,
+    session_id: UUID,
     provider: OAuthProvider,
     auth_settings: AuthSettings,
 ) -> None:
-    """解绑指定第三方身份(行锁账号, 仅将当前启用平台计入剩余可用登录方式)"""
+    """解绑指定第三方身份(行锁账号与当前会话, 仅将当前启用平台计入剩余可用登录方式)"""
     locked = await get_user_by_id_for_update(session, user_id)
     if locked is None:
         raise BusinessException(UserApiCode.USER_NOT_FOUND)
     if locked.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
+
+    await require_active_session_for_update(
+        session,
+        user_id=locked.id,
+        session_id=session_id,
+        now=datetime.now(UTC),
+    )
 
     identities = await list_identities_by_user(session, user_id=locked.id)
     target = next((item for item in identities if item.provider == provider.value), None)

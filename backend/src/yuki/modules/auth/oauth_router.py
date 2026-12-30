@@ -223,6 +223,7 @@ async def unbind_identity(
     await oauth_service.unbind_oauth_identity(
         session,
         user_id=principal.user_id,
+        session_id=principal.session_id,
         provider=provider,
         auth_settings=auth_settings,
     )

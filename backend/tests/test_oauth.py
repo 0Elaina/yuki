@@ -602,7 +602,7 @@ async def test_oauth_only_logout_blocks_first_password_and_disabled_provider_unb
         assert r_unbind_blocked.status_code == 400
         assert r_unbind_blocked.json()["code"] == "AUTH_LAST_LOGIN_METHOD"
 
-        # 3. 纯 OAuth 账号退出登录后, 持未过期旧 Access Token 试图首次设密必须返回 401 且密码仍为空
+        # 3. 纯 OAuth 账号退出登录后, 持未过期旧 Access Token 首次设密与解绑均返回 401 且状态不变
         assert (await oauth_client.post("/api/v1/auth/logout", headers=headers)).status_code == 200
         r_set_pw = await oauth_client.post(
             "/api/v1/auth/password",
@@ -611,6 +611,15 @@ async def test_oauth_only_logout_blocks_first_password_and_disabled_provider_unb
         )
         assert r_set_pw.status_code == 401
         assert r_set_pw.json()["code"] == "AUTH_SESSION_INVALID"
+
+        r_unbind_revoked = await oauth_client.delete(
+            "/api/v1/auth/identities/github", headers=headers
+        )
+        assert r_unbind_revoked.status_code == 401
+        assert r_unbind_revoked.json()["code"] == "AUTH_SESSION_INVALID"
+
+        r_ids = await oauth_client.get("/api/v1/auth/identities", headers=headers)
+        assert sorted(item["provider"] for item in r_ids.json()["data"]) == ["github", "google"]
 
         r_me = await oauth_client.get("/api/v1/users/me", headers=headers)
         assert r_me.status_code == 200
