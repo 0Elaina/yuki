@@ -1,10 +1,12 @@
 import asyncio
+from typing import Any
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from tests.conftest import CaptureMailSender
 
 from yuki.cli import create_admin_account
 from yuki.common.exceptions import BusinessException
@@ -14,92 +16,207 @@ from yuki.modules.auth import service as auth_service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
 from yuki.modules.auth.schemas import ChangePasswordRequest, LoginRequest
 from yuki.modules.users.constants import UserStatus
-from yuki.modules.users.repository import get_user_by_username
+from yuki.modules.users.repository import get_user_by_email, get_user_by_username
 
 
-async def test_register_profile_and_case_insensitive_username(
+async def _register_by_email(
+    client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
+    *,
+    email: str,
+    password: str,
+    display_name: str | None = None,
+    token_transport: str = "body",
+) -> httpx.Response:
+    r_code = await client.post(
+        "/api/v1/auth/email-codes",
+        json={"email": email, "purpose": "register"},
+    )
+    assert r_code.status_code == 200, r_code.text
+    code = mail_sender.latest_code_for(email)
+    body: dict[str, Any] = {
+        "email": email,
+        "code": code,
+        "password": password,
+        "token_transport": token_transport,
+    }
+    if display_name is not None:
+        body["display_name"] = display_name
+    return await client.post("/api/v1/auth/register", json=body)
+
+
+async def test_email_register_auto_username_profile_and_dual_identifier_login(
     pg_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
 ) -> None:
-    # 1. 合法注册(body 模式)直接返回双令牌与资料
-    r_reg = await pg_client.post(
-        "/api/v1/auth/register",
-        json={
-            "username": "Alice_01",
-            "password": "Pass@2026!",
-            "display_name": "Alice",
-            "email": "alice@example.com",
-            "token_transport": "body",
-        },
+    # 1. 发送验证码并完成注册(自动生成唯一用户名, 写入 email_verified_at)
+    r_reg = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="Alice.Dev@Example.com",
+        password="Pass@2026!",
+        display_name="Alice",
+        token_transport="body",
     )
     assert r_reg.status_code == 200, r_reg.text
     reg_data = r_reg.json()["data"]
     assert reg_data["token_transport"] == "body"
     assert reg_data["refresh_token"]
-    assert reg_data["user"]["username"] == "Alice_01"
+    assert reg_data["user"]["email"] == "alice.dev@example.com"
+    assert reg_data["user"]["email_verified_at"] is not None
+    assert reg_data["user"]["username"] == "alice.dev"
     assert reg_data["user"]["account_type"] == "user"
     assert reg_data["user"]["role"] == "user"
     assert reg_data["user"]["has_password"] is True
 
-    # 2. 大小写不敏感查重拦截
+    # 2. 相同邮箱(忽略大小写)发码直接拒绝 409
     r_dup = await pg_client.post(
-        "/api/v1/auth/register",
-        json={"username": "alice_01", "password": "Pass@2026!", "token_transport": "body"},
+        "/api/v1/auth/email-codes",
+        json={"email": "ALICE.DEV@example.com", "purpose": "register"},
     )
     assert r_dup.status_code == 409
-    assert r_dup.json()["code"] == "AUTH_USERNAME_TAKEN"
+    assert r_dup.json()["code"] == "AUTH_EMAIL_TAKEN"
 
-    # 3. 用户名/密码非法字符(中文或空白)在入口被拒
-    r_bad_user = await pg_client.post(
-        "/api/v1/auth/register",
-        json={"username": "中文名", "password": "Pass@2026!"},
+    # 3. 邮箱前缀相同的另一邮箱注册时, 自动追加随机后缀规避用户名冲突
+    r_reg2 = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="alice.dev@other.org",
+        password="Pass@2026!",
     )
-    assert r_bad_user.status_code == 422
+    assert r_reg2.status_code == 200, r_reg2.text
+    user2_username = r_reg2.json()["data"]["user"]["username"]
+    assert user2_username.startswith("alice.dev_") and user2_username != "alice.dev"
+
+    # 4. 登录同时支持邮箱与自动生成的用户名(均大小写不敏感)
+    r_login_email = await pg_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "ALICE.DEV@EXAMPLE.COM",
+            "password": "Pass@2026!",
+            "token_transport": "body",
+        },
+    )
+    assert r_login_email.status_code == 200
+
+    r_login_user = await pg_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "ALICE.DEV",
+            "password": "Pass@2026!",
+            "token_transport": "body",
+        },
+    )
+    assert r_login_user.status_code == 200
+    assert r_login_user.json()["data"]["user"]["id"] == reg_data["user"]["id"]
+
+    # 5. 非法密码与非法验证码在入口被拒
     r_bad_pass = await pg_client.post(
         "/api/v1/auth/register",
-        json={"username": "bob_01", "password": "has space 123"},
+        json={"email": "bob@example.com", "code": "123456", "password": "has space 123"},
     )
     assert r_bad_pass.status_code == 422
+    r_bad_code = await pg_client.post(
+        "/api/v1/auth/register",
+        json={"email": "bob@example.com", "code": "abcdef", "password": "Pass@2026!"},
+    )
+    assert r_bad_code.status_code == 422
 
-    # 4. GET/PATCH /users/me(含 avatar_url 与显式清空 email)
+    # 6. GET/PATCH /users/me 仅可更新 display_name/avatar_url, 不能直接改写 email
     headers = {"Authorization": f"Bearer {reg_data['access_token']}"}
-    r_me = await pg_client.get("/api/v1/users/me", headers=headers)
-    assert r_me.status_code == 200 and r_me.json()["data"]["email"] == "alice@example.com"
-
     r_patch = await pg_client.patch(
         "/api/v1/users/me",
         headers=headers,
         json={
             "display_name": "Alice Updated",
             "avatar_url": "https://s3.yuki.example.com/public/a.webp",
-            "email": None,
+            "email": "hijack@evil.example",
         },
     )
     assert r_patch.status_code == 200
     patched = r_patch.json()["data"]
     assert patched["display_name"] == "Alice Updated"
     assert patched["avatar_url"] == "https://s3.yuki.example.com/public/a.webp"
-    assert patched["email"] is None
+    assert patched["email"] == "alice.dev@example.com"
 
-    # 5. display_name=null、空白与非法 URL 必须返回 422, 不得误清空已有头像
-    r_null_name = await pg_client.patch(
-        "/api/v1/users/me", headers=headers, json={"display_name": None}
-    )
-    assert r_null_name.status_code == 422
+    # display_name=null、空白与非法 URL 返回 422, 不得误清空已有头像
+    assert (
+        await pg_client.patch("/api/v1/users/me", headers=headers, json={"display_name": None})
+    ).status_code == 422
     for bad_avatar in ("   ", "https://:443", "https://example.com:abc"):
-        r_bad_avatar = await pg_client.patch(
-            "/api/v1/users/me", headers=headers, json={"avatar_url": bad_avatar}
-        )
-        assert r_bad_avatar.status_code == 422, bad_avatar
+        assert (
+            await pg_client.patch(
+                "/api/v1/users/me", headers=headers, json={"avatar_url": bad_avatar}
+            )
+        ).status_code == 422
     r_check = await pg_client.get("/api/v1/users/me", headers=headers)
     assert r_check.json()["data"]["avatar_url"] == "https://s3.yuki.example.com/public/a.webp"
 
 
+async def test_email_code_cooldown_max_attempts_and_delivery_failure_rollback(
+    pg_app: FastAPI,
+    pg_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
+) -> None:
+    pg_app.dependency_overrides[get_auth_settings] = lambda: AuthSettings(
+        auth_email_code_max_attempts=2,
+        auth_email_code_cooldown_seconds=60,
+    )
+    try:
+        # 1. 发信失败返回 503 且释放冷却锁, 可立即重试成功
+        mail_sender.fail_next = True
+        r_fail = await pg_client.post(
+            "/api/v1/auth/email-codes",
+            json={"email": "retry@example.com", "purpose": "register"},
+        )
+        assert r_fail.status_code == 503
+        assert r_fail.json()["code"] == "AUTH_EMAIL_SEND_FAILED"
+
+        r_ok = await pg_client.post(
+            "/api/v1/auth/email-codes",
+            json={"email": "retry@example.com", "purpose": "register"},
+        )
+        assert r_ok.status_code == 200
+        real_code = mail_sender.latest_code_for("retry@example.com")
+
+        # 2. 冷却期内重发返回 429
+        r_cd = await pg_client.post(
+            "/api/v1/auth/email-codes",
+            json={"email": "retry@example.com", "purpose": "register"},
+        )
+        assert r_cd.status_code == 429
+        assert r_cd.json()["code"] == "AUTH_EMAIL_CODE_COOLDOWN"
+
+        # 3. 连续输错 2 次后验证码自动作废, 即使随后输入正确验证码也失败
+        wrong_code = "000000" if real_code != "000000" else "999999"
+        for _ in range(2):
+            r_wrong = await pg_client.post(
+                "/api/v1/auth/register",
+                json={"email": "retry@example.com", "code": wrong_code, "password": "Pass@2026!"},
+            )
+            assert r_wrong.status_code == 400
+            assert r_wrong.json()["code"] == "AUTH_EMAIL_CODE_INVALID"
+
+        r_burned = await pg_client.post(
+            "/api/v1/auth/register",
+            json={"email": "retry@example.com", "code": real_code, "password": "Pass@2026!"},
+        )
+        assert r_burned.status_code == 400
+        assert r_burned.json()["code"] == "AUTH_EMAIL_CODE_INVALID"
+    finally:
+        pg_app.dependency_overrides.clear()
+
+
 async def test_cookie_transport_refresh_rotation_and_reuse_detection(
     pg_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
 ) -> None:
-    r_reg = await pg_client.post(
-        "/api/v1/auth/register",
-        json={"username": "web_user", "password": "WebPass#123", "token_transport": "cookie"},
+    r_reg = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="web_user@example.com",
+        password="WebPass#123",
+        token_transport="cookie",
     )
     assert r_reg.status_code == 200
     body = r_reg.json()["data"]
@@ -112,10 +229,7 @@ async def test_cookie_transport_refresh_rotation_and_reuse_detection(
     assert first_cookie
 
     # 1. Cookie 正常刷新轮换 jti
-    r_ref1 = await pg_client.post(
-        "/api/v1/auth/refresh",
-        json={"token_transport": "cookie"},
-    )
+    r_ref1 = await pg_client.post("/api/v1/auth/refresh", json={"token_transport": "cookie"})
     assert r_ref1.status_code == 200
     assert r_ref1.json()["data"]["token_transport"] == "cookie"
     assert r_ref1.json()["data"]["refresh_token"] is None
@@ -138,24 +252,31 @@ async def test_cookie_transport_refresh_rotation_and_reuse_detection(
     assert r_after_revoke.status_code == 401
 
 
-async def test_multi_sessions_password_change_and_logout(
+async def test_multi_sessions_password_change_reset_and_email_change(
     pg_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
 ) -> None:
-    r_dev1 = await pg_client.post(
-        "/api/v1/auth/register",
-        json={"username": "multi_user", "password": "OldPass!123", "token_transport": "body"},
+    r_dev1 = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="multi@example.com",
+        password="OldPass!123",
+        token_transport="body",
     )
     dev1 = r_dev1.json()["data"]
 
     r_dev2 = await pg_client.post(
         "/api/v1/auth/login",
-        json={"username": "MULTI_USER", "password": "OldPass!123", "token_transport": "body"},
+        json={
+            "identifier": "multi@example.com",
+            "password": "OldPass!123",
+            "token_transport": "body",
+        },
     )
     assert r_dev2.status_code == 200
     dev2 = r_dev2.json()["data"]
 
     h1 = {"Authorization": f"Bearer {dev1['access_token']}"}
-    h2 = {"Authorization": f"Bearer {dev2['access_token']}"}
 
     # 查看会话列表应有 2 条, 且正确标注 is_current
     r_list = await pg_client.get("/api/v1/auth/sessions", headers=h1)
@@ -172,14 +293,14 @@ async def test_multi_sessions_password_change_and_logout(
     )
     assert r_wrong.status_code == 400 and r_wrong.json()["code"] == "AUTH_CURRENT_PASSWORD_INVALID"
 
-    r_chg = await pg_client.post(
-        "/api/v1/auth/password",
-        headers=h1,
-        json={"current_password": "OldPass!123", "new_password": "NewPass!456"},
-    )
-    assert r_chg.status_code == 200
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/password",
+            headers=h1,
+            json={"current_password": "OldPass!123", "new_password": "NewPass!456"},
+        )
+    ).status_code == 200
 
-    # 设备 2 刷新失败(已被撤销), 设备 1 刷新仍成功
     assert (
         await pg_client.post(
             "/api/v1/auth/refresh",
@@ -192,9 +313,99 @@ async def test_multi_sessions_password_change_and_logout(
     )
     assert r_dev1_ref.status_code == 200
 
-    # 设备 1 退出登录并验证刷新失效
-    r_logout = await pg_client.post("/api/v1/auth/logout", headers=h1)
-    assert r_logout.status_code == 200
+    # 再开设备 3, 验证换绑邮箱(错误密码不消耗验证码 -> 正确密码与验证码成功后撤其他设备)
+    r_dev3 = await pg_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "multi", "password": "NewPass!456", "token_transport": "body"},
+    )
+    assert r_dev3.status_code == 200
+    dev3 = r_dev3.json()["data"]
+
+    r_same_email = await pg_client.post(
+        "/api/v1/auth/email/change-code",
+        headers=h1,
+        json={"new_email": "multi@example.com"},
+    )
+    assert r_same_email.status_code == 400 and r_same_email.json()["code"] == "AUTH_EMAIL_UNCHANGED"
+
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email/change-code",
+            headers=h1,
+            json={"new_email": "multi.new@example.com"},
+        )
+    ).status_code == 200
+    change_code = mail_sender.latest_code_for("multi.new@example.com")
+
+    r_bad_pw = await pg_client.post(
+        "/api/v1/auth/email/change",
+        headers=h1,
+        json={
+            "new_email": "multi.new@example.com",
+            "code": change_code,
+            "current_password": "WrongPassword1",
+        },
+    )
+    assert r_bad_pw.status_code == 400
+    assert r_bad_pw.json()["code"] == "AUTH_CURRENT_PASSWORD_INVALID"
+
+    # 密码错误未消耗验证码, 改用正确密码立即成功
+    r_chg_email = await pg_client.post(
+        "/api/v1/auth/email/change",
+        headers=h1,
+        json={
+            "new_email": "multi.new@example.com",
+            "code": change_code,
+            "current_password": "NewPass!456",
+        },
+    )
+    assert r_chg_email.status_code == 200
+
+    # 设备 3 被撤销, 设备 1 仍可刷新, 且邮箱已更新
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/refresh",
+            json={"token_transport": "body", "refresh_token": dev3["refresh_token"]},
+        )
+    ).status_code == 401
+    r_me = await pg_client.get("/api/v1/users/me", headers=h1)
+    assert r_me.json()["data"]["email"] == "multi.new@example.com"
+
+    # 忘记密码防枚举: 未注册邮箱首次返回 200 不发信, 冷却内第二次同样返回 429
+    before_count = len(mail_sender.messages)
+    r_ghost1 = await pg_client.post(
+        "/api/v1/auth/email-codes",
+        json={"email": "nobody@example.com", "purpose": "reset_password"},
+    )
+    assert r_ghost1.status_code == 200
+    assert len(mail_sender.messages) == before_count
+    r_ghost2 = await pg_client.post(
+        "/api/v1/auth/email-codes",
+        json={"email": "nobody@example.com", "purpose": "reset_password"},
+    )
+    assert r_ghost2.status_code == 429
+    assert r_ghost2.json()["code"] == "AUTH_EMAIL_CODE_COOLDOWN"
+
+    # 真实邮箱重置密码 -> 撤销全部会话(含设备 1), 旧密码失效、新密码登录成功
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email-codes",
+            json={"email": "multi.new@example.com", "purpose": "reset_password"},
+        )
+    ).status_code == 200
+    reset_code = mail_sender.latest_code_for("multi.new@example.com")
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/password/reset",
+            json={
+                "email": "multi.new@example.com",
+                "code": reset_code,
+                "new_password": "ResetPass!789",
+            },
+        )
+    ).status_code == 200
+
+    # 设备 1 的旧会话已被撤销, 既无法刷新也无法再发起换绑邮箱
     assert (
         await pg_client.post(
             "/api/v1/auth/refresh",
@@ -204,13 +415,32 @@ async def test_multi_sessions_password_change_and_logout(
             },
         )
     ).status_code == 401
+    r_revoked_chg = await pg_client.post(
+        "/api/v1/auth/email/change-code",
+        headers=h1,
+        json={"new_email": "another@example.com"},
+    )
+    assert r_revoked_chg.status_code == 401
+    assert r_revoked_chg.json()["code"] == "AUTH_SESSION_INVALID"
 
-    # 登出后再用新密码登录(h2 仅作对照不复用)
-    _ = h2
     assert (
         await pg_client.post(
             "/api/v1/auth/login",
-            json={"username": "multi_user", "password": "NewPass!456", "token_transport": "body"},
+            json={
+                "identifier": "multi.new@example.com",
+                "password": "NewPass!456",
+                "token_transport": "body",
+            },
+        )
+    ).status_code == 401
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/login",
+            json={
+                "identifier": "multi.new@example.com",
+                "password": "ResetPass!789",
+                "token_transport": "body",
+            },
         )
     ).status_code == 200
 
@@ -220,29 +450,49 @@ async def test_disabled_account_registration_toggle_and_admin_cli(
     pg_client: httpx.AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    # 1. CLI 创建管理员账号并校验幂等防覆写
+    # 1. CLI 创建管理员账号(支持可选邮箱并自动标记已验证, 同时校验用户名与邮箱查重)
     async with db_session_factory() as session:
         admin = await create_admin_account(
             session,
             username="RootAdmin",
             password="AdminPass!2026",
             display_name="Owner",
+            email="Owner@Example.com",
         )
         assert admin.account_type == AccountType.ADMIN.value
         assert admin.role == Role.ADMIN.value
+        assert admin.email == "owner@example.com"
+        assert admin.email_verified_at is not None
 
-        with pytest.raises(ValueError, match="已存在"):
+        with pytest.raises(ValueError, match="用户名已存在"):
             await create_admin_account(session, username="rootadmin", password="AdminPass!2026")
+        with pytest.raises(ValueError, match="邮箱已存在"):
+            await create_admin_account(
+                session,
+                username="SecondAdmin",
+                password="AdminPass!2026",
+                email="OWNER@example.com",
+            )
 
-    # 2. 管理员共用同一登录接口获得 B 端令牌
+    # 2. 管理员既可用短用户名登录, 也可用邮箱登录
     r_login = await pg_client.post(
         "/api/v1/auth/login",
-        json={"username": "rootadmin", "password": "AdminPass!2026", "token_transport": "body"},
+        json={"identifier": "rootadmin", "password": "AdminPass!2026", "token_transport": "body"},
     )
     assert r_login.status_code == 200
     login_data = r_login.json()["data"]
     assert login_data["user"]["account_type"] == "admin"
     assert login_data["user"]["role"] == "admin"
+
+    r_login_email = await pg_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "owner@example.com",
+            "password": "AdminPass!2026",
+            "token_transport": "body",
+        },
+    )
+    assert r_login_email.status_code == 200
 
     # 3. 禁用账号后既不能刷新、不能登录, 也不能用未过期的旧 Access Token 改密
     async with db_session_factory() as session:
@@ -267,18 +517,25 @@ async def test_disabled_account_registration_toggle_and_admin_cli(
 
     r_relogin = await pg_client.post(
         "/api/v1/auth/login",
-        json={"username": "RootAdmin", "password": "AdminPass!2026", "token_transport": "body"},
+        json={"identifier": "RootAdmin", "password": "AdminPass!2026", "token_transport": "body"},
     )
     assert r_relogin.status_code == 403 and r_relogin.json()["code"] == "AUTH_ACCOUNT_DISABLED"
 
-    # 4. 关闭注册开关时拒绝注册
+    # 4. 关闭注册开关时发码与注册均被拒绝
     pg_app.dependency_overrides[get_auth_settings] = lambda: AuthSettings(
         auth_registration_enabled=False
     )
     try:
+        r_closed_code = await pg_client.post(
+            "/api/v1/auth/email-codes",
+            json={"email": "newcomer@example.com", "purpose": "register"},
+        )
+        assert r_closed_code.status_code == 403
+        assert r_closed_code.json()["code"] == "AUTH_REGISTRATION_DISABLED"
+
         r_closed = await pg_client.post(
             "/api/v1/auth/register",
-            json={"username": "newcomer", "password": "Pass@2026!"},
+            json={"email": "newcomer@example.com", "code": "123456", "password": "Pass@2026!"},
         )
         assert r_closed.status_code == 403
         assert r_closed.json()["code"] == "AUTH_REGISTRATION_DISABLED"
@@ -289,12 +546,16 @@ async def test_disabled_account_registration_toggle_and_admin_cli(
 async def test_login_and_change_password_concurrency_and_password_rate_limit(
     pg_app: FastAPI,
     pg_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    r_reg = await pg_client.post(
-        "/api/v1/auth/register",
-        json={"username": "race_user", "password": "OldPass!123", "token_transport": "body"},
+    r_reg = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="race_user@example.com",
+        password="OldPass!123",
+        token_transport="body",
     )
     assert r_reg.status_code == 200
     reg_data = r_reg.json()["data"]
@@ -323,7 +584,7 @@ async def test_login_and_change_password_concurrency_and_password_rate_limit(
             await auth_service.login_with_password(
                 login_session,
                 payload=LoginRequest(
-                    username="race_user",
+                    identifier="race_user@example.com",
                     password="OldPass!123",
                     token_transport=AuthTransport.BODY,
                 ),
@@ -338,7 +599,7 @@ async def test_login_and_change_password_concurrency_and_password_rate_limit(
     # 另一条独立数据库会话在此时完成改密并提交(传入真实当前 session_id 以验证保留当前设备会话)
     reg_session_id = decode_access_token(reg_data["access_token"], settings).session_id
     async with db_session_factory() as chg_session:
-        account = await get_user_by_username(chg_session, "race_user")
+        account = await get_user_by_email(chg_session, "race_user@example.com")
         assert account is not None
         await auth_service.change_password(
             chg_session,
