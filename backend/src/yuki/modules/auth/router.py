@@ -13,6 +13,7 @@ from yuki.core.security import AuthTransport
 from yuki.modules.auth import service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
 from yuki.modules.auth.cookies import clear_refresh_cookie, set_refresh_cookie
+from yuki.modules.auth.email_router import router as email_router
 from yuki.modules.auth.oauth_router import router as oauth_router
 from yuki.modules.auth.schemas import (
     AuthTokenResponse,
@@ -209,4 +210,5 @@ async def update_password(
     return ApiResponse.success()
 
 
+router.include_router(email_router)
 router.include_router(oauth_router)
