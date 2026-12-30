@@ -17,6 +17,12 @@ class UserAccount(Base):
     __tablename__ = "user_accounts"
     __table_args__ = (
         Index("uq_user_accounts_lower_username", text("lower(username)"), unique=True),
+        Index(
+            "uq_user_accounts_lower_email",
+            text("lower(email)"),
+            unique=True,
+            postgresql_where=text("email IS NOT NULL"),
+        ),
         Index("ix_user_accounts_status", "status"),
         {"comment": "用户主账号表"},
     )
@@ -40,7 +46,12 @@ class UserAccount(Base):
     email: Mapped[str | None] = mapped_column(
         String(320),
         nullable=True,
-        comment="联系邮箱",
+        comment="登录邮箱",
+    )
+    email_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="邮箱验证时间",
     )
     avatar_url: Mapped[str | None] = mapped_column(
         String(512),
