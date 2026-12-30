@@ -30,7 +30,7 @@ from yuki.common.codes import CommonApiCode
 from yuki.common.exceptions import BusinessException
 from yuki.common.response import ApiResponse
 from yuki.common.schemas import BaseSchema
-from yuki.core.config import AppEnv, Settings
+from yuki.core.config import AppEnv, MailProvider, Settings
 from yuki.core.logging import _format_sanitized_message, setup_logging
 from yuki.core.net import UnsafeUrlError, create_http_client, validate_outbound_url
 from yuki.core.rate_limit import create_rate_limiter
@@ -74,6 +74,9 @@ def test_production_rejects_empty_and_placeholder_jwt_secrets() -> None:
                 app_env=AppEnv.PRODUCTION,
                 jwt_secret_key=SecretStr(bad_secret),
                 cookie_secure=True,
+                mail_provider=MailProvider.RESEND,
+                resend_api_key=SecretStr("re_test_key"),
+                mail_from_email="noreply@yuki.example.com",
             )
 
     # 生产环境未开 cookie_secure 或任意环境 samesite=none 配 cookie_secure=false 均须拒绝
@@ -82,14 +85,37 @@ def test_production_rejects_empty_and_placeholder_jwt_secrets() -> None:
             app_env=AppEnv.PRODUCTION,
             jwt_secret_key=SecretStr("prod-random-secret-key-with-at-least-32-bytes-ok"),
             cookie_secure=False,
+            mail_provider=MailProvider.RESEND,
+            resend_api_key=SecretStr("re_test_key"),
+            mail_from_email="noreply@yuki.example.com",
         )
     with pytest.raises(ValidationError, match="COOKIE_SAMESITE=none"):
         Settings(app_env=AppEnv.DEVELOPMENT, cookie_samesite="none", cookie_secure=False)
+
+    # 生产环境禁止 console 邮件通道; smtp/resend 缺凭据或 TLS 冲突均须拒绝
+    with pytest.raises(ValidationError, match="MAIL_PROVIDER=console"):
+        Settings(
+            app_env=AppEnv.PRODUCTION,
+            jwt_secret_key=SecretStr("prod-random-secret-key-with-at-least-32-bytes-ok"),
+            cookie_secure=True,
+            mail_provider=MailProvider.CONSOLE,
+        )
+    with pytest.raises(ValidationError, match="SMTP_USE_TLS"):
+        Settings(
+            app_env=AppEnv.DEVELOPMENT,
+            mail_provider=MailProvider.SMTP,
+            smtp_host="smtp.example.com",
+            smtp_use_tls=True,
+            smtp_start_tls=True,
+        )
 
     valid = Settings(
         app_env=AppEnv.PRODUCTION,
         jwt_secret_key=SecretStr("prod-random-secret-key-with-at-least-32-bytes-ok"),
         cookie_secure=True,
+        mail_provider=MailProvider.RESEND,
+        resend_api_key=SecretStr("re_test_key"),
+        mail_from_email="noreply@yuki.example.com",
     )
     assert valid.is_production is True
 
