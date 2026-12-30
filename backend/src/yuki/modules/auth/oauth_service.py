@@ -46,8 +46,11 @@ from yuki.modules.auth.oauth_store import (
     save_oauth_state,
     save_oauth_ticket,
 )
-from yuki.modules.auth.repository import get_user_session_by_id
-from yuki.modules.auth.service import AuthIssueResult, issue_new_session
+from yuki.modules.auth.service import (
+    AuthIssueResult,
+    issue_new_session,
+    require_active_session_for_update,
+)
 from yuki.modules.users.constants import (
     DISPLAY_NAME_MAX_LENGTH,
     USERNAME_MAX_LENGTH,
@@ -402,15 +405,13 @@ async def confirm_oauth_bind(
     if locked.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
 
-    # 复检发起绑定的原会话仍有效, 防止退出或踢除设备后遗留授权继续落库
-    now = datetime.now(UTC)
-    auth_session = await get_user_session_by_id(session, user_id=user_id, session_id=session_id)
-    if (
-        auth_session is None
-        or auth_session.revoked_at is not None
-        or auth_session.expires_at <= now
-    ):
-        raise BusinessException(AuthApiCode.AUTH_SESSION_INVALID)
+    # 在账号行锁内锁定并复检原会话仍有效, 与登出/踢除设备严格串行化
+    await require_active_session_for_update(
+        session,
+        user_id=user_id,
+        session_id=session_id,
+        now=datetime.now(UTC),
+    )
 
     existing_provider = await get_identity_by_user_and_provider(
         session, user_id=user_id, provider=ticket_payload.provider
@@ -478,8 +479,9 @@ async def unbind_oauth_identity(
     *,
     user_id: UUID,
     provider: OAuthProvider,
+    auth_settings: AuthSettings,
 ) -> None:
-    """解绑指定第三方身份(行锁账号防止并发解绑导致丢失全部登录方式)"""
+    """解绑指定第三方身份(行锁账号, 仅将当前启用平台计入剩余可用登录方式)"""
     locked = await get_user_by_id_for_update(session, user_id)
     if locked is None:
         raise BusinessException(UserApiCode.USER_NOT_FOUND)
@@ -491,7 +493,13 @@ async def unbind_oauth_identity(
     if target is None:
         raise BusinessException(AuthApiCode.AUTH_IDENTITY_NOT_FOUND)
 
-    remaining_methods = (1 if locked.password_hash is not None else 0) + (len(identities) - 1)
+    enabled_providers = {item.value for item in auth_settings.enabled_oauth_providers()}
+    remaining_usable_oauth = sum(
+        1
+        for item in identities
+        if item.provider != provider.value and item.provider in enabled_providers
+    )
+    remaining_methods = (1 if locked.password_hash is not None else 0) + remaining_usable_oauth
     if remaining_methods < 1:
         raise BusinessException(AuthApiCode.AUTH_LAST_LOGIN_METHOD)
 

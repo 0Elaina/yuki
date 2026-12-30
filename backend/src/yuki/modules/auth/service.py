@@ -330,6 +330,24 @@ async def revoke_target_session(
     await session.commit()
 
 
+async def require_active_session_for_update(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    session_id: UUID,
+    now: datetime,
+) -> None:
+    """在账号行锁内锁定并核验当前会话仍有效(与登出/踢除设备严格串行化)"""
+    auth_session = await get_session_by_id_for_update(session, session_id)
+    if (
+        auth_session is None
+        or auth_session.user_id != user_id
+        or auth_session.revoked_at is not None
+        or auth_session.expires_at <= now
+    ):
+        raise BusinessException(AuthApiCode.AUTH_SESSION_INVALID)
+
+
 async def change_password(
     session: AsyncSession,
     *,
@@ -364,6 +382,12 @@ async def change_password(
         raise BusinessException(AuthApiCode.AUTH_CURRENT_PASSWORD_INVALID)
 
     now = datetime.now(UTC)
+    await require_active_session_for_update(
+        session,
+        user_id=locked.id,
+        session_id=current_session_id,
+        now=now,
+    )
     locked.password_hash = new_hash
     locked.updated_at = now
     await revoke_other_sessions(

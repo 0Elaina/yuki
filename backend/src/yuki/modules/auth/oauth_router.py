@@ -218,10 +218,12 @@ async def unbind_identity(
     provider: OAuthProvider,
     principal: CurrentPrincipal,
     session: DbSession,
+    auth_settings: Annotated[AuthSettings, Depends(get_auth_settings)],
 ) -> ApiResponse[None]:
     await oauth_service.unbind_oauth_identity(
         session,
         user_id=principal.user_id,
         provider=provider,
+        auth_settings=auth_settings,
     )
     return ApiResponse.success()

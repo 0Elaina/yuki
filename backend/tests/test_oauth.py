@@ -232,7 +232,13 @@ async def test_oauth_login_pkce_ticket_exchange_replay_and_unbind_invalidation(
         assert "HttpOnly" in r_ex2.headers.get("set-cookie", "")
         h_user = {"Authorization": f"Bearer {ex_data['access_token']}"}
 
-        # 4. 回调签发新登录票后, 用户在换票前补设密码并解绑 Google -> 先前签发的登录票失效
+        # 4. 回调签发新登录票后:
+        # 4a. 纯 OAuth 账号未设密码前禁止解绑唯一 Google 身份
+        r_unbind_last = await oauth_client.delete("/api/v1/auth/identities/google", headers=h_user)
+        assert r_unbind_last.status_code == 400
+        assert r_unbind_last.json()["code"] == "AUTH_LAST_LOGIN_METHOD"
+
+        # 4b. 签发新登录票后补设密码并解绑 Google -> 先前签发的登录票失效
         verifier3, challenge3 = _pkce_pair()
         r_auth3 = await oauth_client.post(
             "/api/v1/auth/oauth/google/authorize",
@@ -387,7 +393,7 @@ async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
         # 确认前数据库未写入绑定
         assert (await oauth_client.get("/api/v1/auth/identities", headers=h_a)).json()["data"] == []
 
-        # 跨用户(用户 B)试图拿 A 的 bind_ticket 提交必须被拒绝
+        # 跨用户(用户 B)试图拿 A 的 bind_ticket 提交必须被拒绝(同时消耗一次性票)
         r_hijack = await oauth_client.post(
             "/api/v1/auth/identities/bind/confirm",
             headers=h_b,
@@ -395,6 +401,34 @@ async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
         )
         assert r_hijack.status_code == 401
         assert r_hijack.json()["code"] == "AUTH_OAUTH_TICKET_INVALID"
+
+        # 2b. 原用户 A 重新通过完整 HTTP 路径(bind -> callback -> bind/confirm)成功绑定 GitHub
+        ver_a2, ch_a2 = _pkce_pair()
+        r_bind_a2 = await oauth_client.post(
+            "/api/v1/auth/identities/github/bind",
+            headers=h_a,
+            json={"redirect_uri": "http://localhost:3000/settings", "code_challenge": ch_a2},
+        )
+        assert r_bind_a2.status_code == 200
+        st_a2 = parse_qs(urlsplit(r_bind_a2.json()["data"]["authorize_url"]).query)["state"][0]
+        r_cb_a2 = await oauth_client.get(
+            "/api/v1/auth/oauth/github/callback", params={"code": "c1-ok", "state": st_a2}
+        )
+        assert r_cb_a2.status_code == 302
+        bind_ticket_ok = parse_qs(urlsplit(r_cb_a2.headers["location"]).query)["ticket"][0]
+        r_confirm_ok = await oauth_client.post(
+            "/api/v1/auth/identities/bind/confirm",
+            headers=h_a,
+            json={"ticket": bind_ticket_ok, "code_verifier": ver_a2},
+        )
+        assert r_confirm_ok.status_code == 200
+        assert r_confirm_ok.json()["data"]["provider"] == "github"
+        assert r_confirm_ok.json()["data"]["provider_username"] == "dev42"
+
+        # 2c. 随后解绑以清空 A 的 GitHub, 供下方双会话并发争用测试复用
+        assert (
+            await oauth_client.delete("/api/v1/auth/identities/github", headers=h_a)
+        ).status_code == 200
 
         # 3. 并发双会话争用同一 GitHub 身份: 一方成功、另一方返回 409(无 MissingGreenlet)
         settings: Settings = oauth_app.state.settings
@@ -483,5 +517,103 @@ async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
         r_unbind_dis = await oauth_client.delete("/api/v1/auth/identities/github", headers=h_b)
         assert r_unbind_dis.status_code == 403
         assert r_unbind_dis.json()["code"] == "AUTH_ACCOUNT_DISABLED"
+    finally:
+        oauth_app.dependency_overrides.clear()
+
+
+async def test_oauth_only_logout_blocks_first_password_and_disabled_provider_unbind_guard(
+    oauth_app: FastAPI,
+    oauth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current_settings = _oauth_auth_settings()
+    oauth_app.dependency_overrides[get_auth_settings] = lambda: current_settings
+
+    profiles = {
+        OAuthProvider.GOOGLE: OAuthUserProfile(
+            provider=OAuthProvider.GOOGLE,
+            provider_user_id="g-lock-1",
+            email="lock@gmail.com",
+            username=None,
+            display_name="LockUser",
+            avatar_url=None,
+        ),
+        OAuthProvider.GITHUB: OAuthUserProfile(
+            provider=OAuthProvider.GITHUB,
+            provider_user_id="gh-lock-1",
+            email="lock@github.com",
+            username="lockgh",
+            display_name="LockGH",
+            avatar_url=None,
+        ),
+    }
+
+    async def _fake_fetch(*, provider: OAuthProvider, **_: object) -> OAuthUserProfile:
+        return profiles[provider]
+
+    monkeypatch.setattr(oauth_service, "fetch_oauth_profile", _fake_fetch)
+    try:
+        # 1. 纯 OAuth 登录 Google 并再手动绑定 GitHub(仍无密码)
+        ver1, ch1 = _pkce_pair()
+        r_a = await oauth_client.post(
+            "/api/v1/auth/oauth/google/authorize",
+            json={"redirect_uri": "http://localhost:3000/cb", "code_challenge": ch1},
+        )
+        st1 = parse_qs(urlsplit(r_a.json()["data"]["authorize_url"]).query)["state"][0]
+        r_cb = await oauth_client.get(
+            "/api/v1/auth/oauth/google/callback", params={"code": "g1", "state": st1}
+        )
+        tk1 = parse_qs(urlsplit(r_cb.headers["location"]).query)["ticket"][0]
+        r_ex = await oauth_client.post(
+            "/api/v1/auth/oauth/exchange",
+            json={"ticket": tk1, "code_verifier": ver1, "token_transport": "body"},
+        )
+        headers = {"Authorization": f"Bearer {r_ex.json()['data']['access_token']}"}
+
+        ver2, ch2 = _pkce_pair()
+        r_b = await oauth_client.post(
+            "/api/v1/auth/identities/github/bind",
+            headers=headers,
+            json={"redirect_uri": "http://localhost:3000/settings", "code_challenge": ch2},
+        )
+        st2 = parse_qs(urlsplit(r_b.json()["data"]["authorize_url"]).query)["state"][0]
+        r_cb2 = await oauth_client.get(
+            "/api/v1/auth/oauth/github/callback", params={"code": "gh1", "state": st2}
+        )
+        btk = parse_qs(urlsplit(r_cb2.headers["location"]).query)["ticket"][0]
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/identities/bind/confirm",
+                headers=headers,
+                json={"ticket": btk, "code_verifier": ver2},
+            )
+        ).status_code == 200
+
+        # 2. 停用 GitHub 平台后, 已停用平台不得计入剩余可用登录方式 -> 解绑 Google 必须被拒绝
+        current_settings = AuthSettings(
+            google_client_id="google-cid",
+            google_client_secret=SecretStr("google-secret"),
+            github_client_id="",
+            github_client_secret=SecretStr(""),
+        )
+        r_unbind_blocked = await oauth_client.delete(
+            "/api/v1/auth/identities/google", headers=headers
+        )
+        assert r_unbind_blocked.status_code == 400
+        assert r_unbind_blocked.json()["code"] == "AUTH_LAST_LOGIN_METHOD"
+
+        # 3. 纯 OAuth 账号退出登录后, 持未过期旧 Access Token 试图首次设密必须返回 401 且密码仍为空
+        assert (await oauth_client.post("/api/v1/auth/logout", headers=headers)).status_code == 200
+        r_set_pw = await oauth_client.post(
+            "/api/v1/auth/password",
+            headers=headers,
+            json={"new_password": "StolenPass!123"},
+        )
+        assert r_set_pw.status_code == 401
+        assert r_set_pw.json()["code"] == "AUTH_SESSION_INVALID"
+
+        r_me = await oauth_client.get("/api/v1/users/me", headers=headers)
+        assert r_me.status_code == 200
+        assert r_me.json()["data"]["has_password"] is False
     finally:
         oauth_app.dependency_overrides.clear()
