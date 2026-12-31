@@ -641,14 +641,14 @@ async def test_disabled_account_registration_toggle_and_admin_cli(
     pg_client: httpx.AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    # 1. CLI 创建管理员账号(支持可选邮箱并自动标记已验证, 同时校验用户名与邮箱查重)
+    # 1. CLI 创建管理员账号(采用 EmailStr 返回的规范地址并自动标记已验证, 同时校验用户名与邮箱查重)
     async with db_session_factory() as session:
         admin = await create_admin_account(
             session,
             username="RootAdmin",
             password="AdminPass!2026",
             display_name="Owner",
-            email="Owner@Example.com",
+            email="Owner <Owner@Example.com>",
         )
         assert admin.account_type == AccountType.ADMIN.value
         assert admin.role == Role.ADMIN.value

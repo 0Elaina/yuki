@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import logging
 import os
@@ -508,6 +509,26 @@ async def test_mail_senders_console_smtp_and_resend() -> None:
         pytest.raises(MailDeliveryError),
     ):
         await smtp_sender.send(msg)
+
+    async def _hanging_smtp(*_: object, **__: object) -> None:
+        await asyncio.sleep(1.0)
+
+    fast_timeout_smtp = SmtpEmailSender(
+        from_name="Yuki",
+        from_email="noreply@yuki.example.com",
+        host="smtp.example.com",
+        port=587,
+        username="",
+        password="",
+        use_tls=False,
+        start_tls=True,
+        timeout=0.05,
+    )
+    with (
+        patch("yuki.core.mail.aiosmtplib.send", side_effect=_hanging_smtp),
+        pytest.raises(MailDeliveryError),
+    ):
+        await fast_timeout_smtp.send(msg)
 
     captured_auth: list[str] = []
 

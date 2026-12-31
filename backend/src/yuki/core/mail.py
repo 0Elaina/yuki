@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from email.message import EmailMessage as MimeEmailMessage
 from email.utils import formataddr
@@ -88,17 +89,20 @@ class SmtpEmailSender:
             mime.add_alternative(message.html_body, subtype="html")
 
         try:
-            await aiosmtplib.send(
-                mime,
-                hostname=self._host,
-                port=self._port,
-                username=self._username,
-                password=self._password,
-                use_tls=self._use_tls,
-                start_tls=self._start_tls,
+            await asyncio.wait_for(
+                aiosmtplib.send(
+                    mime,
+                    hostname=self._host,
+                    port=self._port,
+                    username=self._username,
+                    password=self._password,
+                    use_tls=self._use_tls,
+                    start_tls=self._start_tls,
+                    timeout=self._timeout,
+                ),
                 timeout=self._timeout,
             )
-        except (aiosmtplib.SMTPException, OSError) as exc:
+        except (aiosmtplib.SMTPException, OSError, TimeoutError) as exc:
             logger.warning("SMTP 邮件发送失败 [host={}] [error={}]", self._host, type(exc).__name__)
             raise MailDeliveryError("SMTP 邮件发送失败") from exc
 

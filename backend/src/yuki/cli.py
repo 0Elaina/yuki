@@ -41,13 +41,13 @@ _EMAIL_ADAPTER = TypeAdapter(EmailStr)
 def _validate_optional_email(raw_email: str | None) -> str | None:
     if raw_email is None or not raw_email.strip():
         return None
-    normalized = normalize_email(raw_email)
-    if len(normalized) > EMAIL_MAX_LENGTH:
-        raise ValueError(f"邮箱长度不能超过 {EMAIL_MAX_LENGTH} 字符")
     try:
-        _EMAIL_ADAPTER.validate_python(normalized)
+        validated = str(_EMAIL_ADAPTER.validate_python(raw_email.strip()))
     except ValidationError as exc:
         raise ValueError(f"邮箱格式无效: {raw_email}") from exc
+    normalized = normalize_email(validated)
+    if len(normalized) > EMAIL_MAX_LENGTH:
+        raise ValueError(f"邮箱长度不能超过 {EMAIL_MAX_LENGTH} 字符")
     return normalized
 
 
