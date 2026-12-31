@@ -10,8 +10,8 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from tests.conftest import CaptureMailSender
 
+from tests.conftest import CaptureMailSender
 from yuki.common.exceptions import BusinessException
 from yuki.core.config import AppEnv, Settings
 from yuki.core.security import decode_access_token
@@ -125,26 +125,83 @@ async def test_fetch_oauth_profile_real_authlib_httpx2_and_timeout() -> None:
     assert profile.email_verified is True
     assert profile.avatar_url == "https://avatars.githubusercontent.com/u/9001"
 
-    def _google_unverified_handler(request: httpx2.Request) -> httpx2.Response:
+    def _google_cases_handler(request: httpx2.Request) -> httpx2.Response:
         if str(request.url) == "https://oauth2.googleapis.com/token":
-            return httpx2.Response(200, json={"access_token": "g_tok", "token_type": "bearer"})
+            body = request.content.decode("utf-8")
+            tok = "tok_ext" if "code=ext" in body else ("tok_hd" if "code=hd" in body else "tok_g")
+            return httpx2.Response(200, json={"access_token": tok, "token_type": "bearer"})
         if str(request.url) == "https://openidconnect.googleapis.com/v1/userinfo":
+            auth = request.headers.get("authorization", "")
+            if auth == "Bearer tok_ext":
+                return httpx2.Response(
+                    200,
+                    json={"sub": "g-ext", "email": "u@external.org", "email_verified": True},
+                )
+            if auth == "Bearer tok_hd":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "sub": "g-hd",
+                        "email": "u@corp.example",
+                        "email_verified": True,
+                        "hd": "corp.example",
+                    },
+                )
             return httpx2.Response(
                 200,
-                json={"sub": "g-unverified", "email": "u@example.com", "email_verified": False},
+                json={"sub": "g-gmail", "email": "u@gmail.com", "email_verified": True},
             )
         return httpx2.Response(404)
 
-    g_profile = await fetch_oauth_profile(
+    g_ext = await fetch_oauth_profile(
         provider=OAuthProvider.GOOGLE,
         credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
         callback_url="http://localhost:8000/api/v1/auth/oauth/google/callback",
-        code="g-code",
+        code="ext",
         code_verifier="v" * 48,
-        transport=httpx2.MockTransport(_google_unverified_handler),
+        transport=httpx2.MockTransport(_google_cases_handler),
     )
-    assert g_profile.email == "u@example.com"
-    assert g_profile.email_verified is False
+    assert g_ext.email == "u@external.org" and g_ext.email_verified is False
+
+    g_hd = await fetch_oauth_profile(
+        provider=OAuthProvider.GOOGLE,
+        credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+        callback_url="http://localhost:8000/api/v1/auth/oauth/google/callback",
+        code="hd",
+        code_verifier="v" * 48,
+        transport=httpx2.MockTransport(_google_cases_handler),
+    )
+    assert g_hd.email == "u@corp.example" and g_hd.email_verified is True
+
+    g_gmail = await fetch_oauth_profile(
+        provider=OAuthProvider.GOOGLE,
+        credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+        callback_url="http://localhost:8000/api/v1/auth/oauth/google/callback",
+        code="gmail",
+        code_verifier="v" * 48,
+        transport=httpx2.MockTransport(_google_cases_handler),
+    )
+    assert g_gmail.email == "u@gmail.com" and g_gmail.email_verified is True
+
+    def _github_emails_502_handler(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url) == "https://github.com/login/oauth/access_token":
+            return httpx2.Response(200, json={"access_token": "gho_502", "token_type": "bearer"})
+        if str(request.url) == "https://api.github.com/user":
+            return httpx2.Response(200, json={"id": 9002, "login": "gh_fail", "email": None})
+        if str(request.url) == "https://api.github.com/user/emails":
+            return httpx2.Response(502, text="bad gateway")
+        return httpx2.Response(404)
+
+    with pytest.raises(BusinessException) as gh_err:
+        await fetch_oauth_profile(
+            provider=OAuthProvider.GITHUB,
+            credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+            callback_url="http://localhost:8000/api/v1/auth/oauth/github/callback",
+            code="gh-502",
+            code_verifier="v" * 48,
+            transport=httpx2.MockTransport(_github_emails_502_handler),
+        )
+    assert gh_err.value.api_code.code == "AUTH_OAUTH_EXCHANGE_FAILED"
 
     def _timeout_handler(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ReadTimeout("upstream timed out", request=request)

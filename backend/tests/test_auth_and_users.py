@@ -12,9 +12,12 @@ from yuki.cli import create_admin_account
 from yuki.common.exceptions import BusinessException
 from yuki.core.config import AppEnv, Settings
 from yuki.core.security import AccountType, AuthTransport, Role, decode_access_token, hash_password
+from yuki.modules.auth import email_service
 from yuki.modules.auth import service as auth_service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
-from yuki.modules.auth.schemas import ChangePasswordRequest, LoginRequest
+from yuki.modules.auth.constants import EmailCodePurpose
+from yuki.modules.auth.email_code_store import save_email_code
+from yuki.modules.auth.schemas import ChangeEmailRequest, ChangePasswordRequest, LoginRequest
 from yuki.modules.users.constants import UserStatus
 from yuki.modules.users.repository import (
     create_user_account,
@@ -272,6 +275,127 @@ async def test_unverified_email_rejected_and_reset_password_suppresses_delivery_
     )
     assert r_reset_cd.status_code == 429
     assert r_reset_cd.json()["code"] == "AUTH_EMAIL_CODE_COOLDOWN"
+
+    # 3. 未验证邮箱账号本人可通过 change-code + change 完成同址验证(不被 UNCHANGED/TAKEN 阻断)
+    r_unverified_tok = await pg_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "unverified_user", "password": "Pass@2026!"},
+    )
+    h_unverified = {"Authorization": f"Bearer {r_unverified_tok.json()['data']['access_token']}"}
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email/change-code",
+            headers=h_unverified,
+            json={"new_email": "unverified@example.com"},
+        )
+    ).status_code == 200
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email/change",
+            headers=h_unverified,
+            json={
+                "new_email": "unverified@example.com",
+                "code": mail_sender.latest_code_for("unverified@example.com"),
+                "current_password": "Pass@2026!",
+            },
+        )
+    ).status_code == 200
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/login",
+            json={"identifier": "unverified@example.com", "password": "Pass@2026!"},
+        )
+    ).status_code == 200
+
+    # 4. 跨账号找回密码拦截: A 收码后换绑邮箱, B 注册该旧邮箱后, A 的旧找回码不得重置 B 的密码
+    r_a = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="transfer@example.com",
+        password="UserAPass!1",
+    )
+    assert r_a.status_code == 200
+    h_a = {"Authorization": f"Bearer {r_a.json()['data']['access_token']}"}
+
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email-codes",
+            json={"email": "transfer@example.com", "purpose": "reset_password"},
+        )
+    ).status_code == 200
+    a_reset_code = mail_sender.latest_code_for("transfer@example.com")
+
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email/change-code",
+            headers=h_a,
+            json={"new_email": "a.moved@example.com"},
+        )
+    ).status_code == 200
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email/change",
+            headers=h_a,
+            json={
+                "new_email": "a.moved@example.com",
+                "code": mail_sender.latest_code_for("a.moved@example.com"),
+                "current_password": "UserAPass!1",
+            },
+        )
+    ).status_code == 200
+
+    r_b = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="userb.init@example.com",
+        password="UserBPass!2",
+    )
+    assert r_b.status_code == 200
+    b_data = r_b.json()["data"]
+    h_b = {"Authorization": f"Bearer {b_data['access_token']}"}
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email/change-code",
+            headers=h_b,
+            json={"new_email": "transfer@example.com"},
+        )
+    ).status_code == 200
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/email/change",
+            headers=h_b,
+            json={
+                "new_email": "transfer@example.com",
+                "code": mail_sender.latest_code_for("transfer@example.com"),
+                "current_password": "UserBPass!2",
+            },
+        )
+    ).status_code == 200
+
+    r_cross_reset = await pg_client.post(
+        "/api/v1/auth/password/reset",
+        json={
+            "email": "transfer@example.com",
+            "code": a_reset_code,
+            "new_password": "HijackPass!9",
+        },
+    )
+    assert r_cross_reset.status_code == 400
+    assert r_cross_reset.json()["code"] == "AUTH_EMAIL_CODE_INVALID"
+
+    # B 的会话与原密码保持完好
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/refresh",
+            json={"token_transport": "body", "refresh_token": b_data["refresh_token"]},
+        )
+    ).status_code == 200
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/login",
+            json={"identifier": "transfer@example.com", "password": "UserBPass!2"},
+        )
+    ).status_code == 200
 
 
 async def test_cookie_transport_refresh_rotation_and_reuse_detection(
@@ -718,3 +842,65 @@ async def test_login_and_change_password_concurrency_and_password_rate_limit(
         assert "retry-after" in r_limited.headers
     finally:
         pg_app.dependency_overrides.clear()
+
+    # 2. 双数据库会话交错: 旧邮箱登录在验密暂停期间换绑完成, 恢复后旧邮箱登录必须被行锁复检拒绝
+    email_login_started = asyncio.Event()
+    allow_email_login_continue = asyncio.Event()
+
+    async def _slow_email_login_verify(plain: str, hashed: str) -> bool:
+        if plain == "NewPass!456" and not email_login_started.is_set():
+            email_login_started.set()
+            await allow_email_login_continue.wait()
+        return await real_verify(plain, hashed)
+
+    monkeypatch.setattr(auth_service, "verify_password_async", _slow_email_login_verify)
+    app_settings: Settings = pg_app.state.settings
+    redis_cli = pg_app.state.redis
+
+    async def _run_old_email_login() -> None:
+        async with db_session_factory() as login_session:
+            await auth_service.login_with_password(
+                login_session,
+                payload=LoginRequest(
+                    identifier="race_user@example.com",
+                    password="NewPass!456",
+                    token_transport=AuthTransport.BODY,
+                ),
+                settings=app_settings,
+                ip_address="127.0.0.1",
+                user_agent="test-email-race",
+            )
+
+    email_login_task = asyncio.create_task(_run_old_email_login())
+    await email_login_started.wait()
+
+    async with db_session_factory() as chg_email_session:
+        account = await get_user_by_email(chg_email_session, "race_user@example.com")
+        assert account is not None
+        await save_email_code(
+            redis_cli,
+            settings=app_settings,
+            purpose=EmailCodePurpose.CHANGE_EMAIL,
+            email="race_user.new@example.com",
+            code="654321",
+            ttl_seconds=300,
+            user_id=account.id,
+        )
+        await email_service.change_email(
+            chg_email_session,
+            redis_cli,
+            user_id=account.id,
+            current_session_id=reg_session_id,
+            payload=ChangeEmailRequest(
+                new_email="race_user.new@example.com",
+                code="654321",
+                current_password="NewPass!456",
+            ),
+            settings=app_settings,
+            auth_settings=AuthSettings(),
+        )
+
+    allow_email_login_continue.set()
+    with pytest.raises(BusinessException) as email_exc:
+        await email_login_task
+    assert email_exc.value.api_code.code == "AUTH_INVALID_CREDENTIALS"
