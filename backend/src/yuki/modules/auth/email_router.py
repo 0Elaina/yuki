@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 
 from yuki.common.auth import CurrentPrincipal, get_app_settings
 from yuki.common.response import ApiResponse
@@ -38,6 +38,7 @@ router = APIRouter()
 )
 async def send_email_code(
     payload: SendEmailCodeRequest,
+    background_tasks: BackgroundTasks,
     session: DbSession,
     redis_client: RedisClient,
     mail_sender: MailSender,
@@ -49,6 +50,7 @@ async def send_email_code(
         redis_client,
         mail_sender,
         payload=payload,
+        background_tasks=background_tasks,
         settings=settings,
         auth_settings=auth_settings,
     )

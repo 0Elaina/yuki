@@ -149,7 +149,7 @@ async def register_account(
     if existing is not None:
         raise BusinessException(AuthApiCode.AUTH_EMAIL_TAKEN)
 
-    verified = await verify_and_consume_email_code(
+    verify_result = await verify_and_consume_email_code(
         redis_client,
         settings=settings,
         purpose=EmailCodePurpose.REGISTER,
@@ -157,7 +157,7 @@ async def register_account(
         code=payload.code,
         max_attempts=auth_settings.auth_email_code_max_attempts,
     )
-    if not verified:
+    if not verify_result.verified:
         raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
 
     password_hash = await hash_password_async(payload.password)
@@ -209,8 +209,11 @@ async def login_with_password(
     ip_address: str | None,
     user_agent: str | None,
 ) -> AuthIssueResult:
-    """校验邮箱或用户名与密码并创建新会话(锁外验密, 短事务行锁复检哈希与状态防与改密竞争)"""
-    account = await get_user_by_identifier(session, payload.identifier)
+    """校验邮箱或用户名与密码并创建新会话(锁外验密, 短事务行锁复检凭据、邮箱与状态防并发竞争)"""
+    cleaned_identifier = payload.identifier.strip()
+    login_email = normalize_email(cleaned_identifier) if "@" in cleaned_identifier else None
+
+    account = await get_user_by_identifier(session, cleaned_identifier)
     if account is None or account.password_hash is None:
         raise BusinessException(AuthApiCode.AUTH_INVALID_CREDENTIALS)
 
@@ -223,6 +226,12 @@ async def login_with_password(
 
     locked = await get_user_by_id_for_update(session, account_id)
     if locked is None or locked.password_hash != snapshot_hash:
+        raise BusinessException(AuthApiCode.AUTH_INVALID_CREDENTIALS)
+    if login_email is not None and (
+        locked.email is None
+        or locked.email_verified_at is None
+        or normalize_email(locked.email) != login_email
+    ):
         raise BusinessException(AuthApiCode.AUTH_INVALID_CREDENTIALS)
     if locked.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)

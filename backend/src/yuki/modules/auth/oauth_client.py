@@ -22,6 +22,7 @@ _GITHUB_API_HEADERS = {
     "X-GitHub-Api-Version": "2022-11-28",
 }
 _GITHUB_EMAILS_URL = "https://api.github.com/user/emails"
+_GOOGLE_MANAGED_EMAIL_DOMAINS = ("@gmail.com", "@googlemail.com")
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
 
 
@@ -186,16 +187,13 @@ def _sanitize_avatar_url(raw: Any) -> str | None:
 
 
 async def _fetch_github_primary_email(client: AsyncOAuth2Client) -> str | None:
-    try:
-        resp = await client.get(_GITHUB_EMAILS_URL, headers=_GITHUB_API_HEADERS)
-        if resp.status_code != 200:
-            return None
-        items: Any = resp.json()
-    except (httpx2.HTTPError, ValueError):
-        return None
-
+    resp = await client.get(_GITHUB_EMAILS_URL, headers=_GITHUB_API_HEADERS)
+    if resp.status_code != 200:
+        raise BusinessException(AuthApiCode.AUTH_OAUTH_EXCHANGE_FAILED)
+    items: Any = resp.json()
     if not isinstance(items, list):
-        return None
+        raise BusinessException(AuthApiCode.AUTH_OAUTH_EXCHANGE_FAILED)
+
     for item in items:
         if (
             isinstance(item, dict)
@@ -253,7 +251,18 @@ async def fetch_oauth_profile(
                 if not raw_sub:
                     raise BusinessException(AuthApiCode.AUTH_OAUTH_EXCHANGE_FAILED)
                 email = data.get("email") if isinstance(data.get("email"), str) else None
-                email_verified = bool(email and data.get("email_verified") is True)
+                raw_hd = data.get("hd")
+                hosted_domain = (
+                    raw_hd.strip() if isinstance(raw_hd, str) and raw_hd.strip() else None
+                )
+                is_google_managed = bool(
+                    email
+                    and (
+                        email.lower().endswith(_GOOGLE_MANAGED_EMAIL_DOMAINS)
+                        or hosted_domain is not None
+                    )
+                )
+                email_verified = bool(data.get("email_verified") is True and is_google_managed)
                 name = data.get("name") if isinstance(data.get("name"), str) else None
                 return OAuthUserProfile(
                     provider=provider,

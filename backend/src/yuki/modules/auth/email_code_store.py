@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import secrets
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -19,7 +20,7 @@ from yuki.modules.users.constants import normalize_email
 _REDIS_ERRORS = (RedisError, OSError, TimeoutError)
 _HMAC_DOMAIN = b"yuki-auth-email-code-v1"
 
-# 原子校验并消费验证码: 命中时立即删除防重放, 失配时累加错误次数并在达上限后作废
+# 原子校验并消费验证码: 命中时删除并返回绑定的 user_id, 失配时累加错误次数并在达上限后作废
 _VERIFY_CONSUME_LUA = """
 local key = KEYS[1]
 local expected_digest = ARGV[1]
@@ -28,24 +29,33 @@ local max_attempts = tonumber(ARGV[3])
 
 local values = redis.call('HMGET', key, 'digest', 'user_id')
 local stored_digest = values[1]
-local stored_user_id = values[2]
+local stored_user_id = values[2] or ''
 if not stored_digest then
-    return 0
+    return {0, ''}
 end
 if expected_user_id ~= '' and stored_user_id ~= expected_user_id then
-    return 0
+    return {0, ''}
 end
 if stored_digest == expected_digest then
     redis.call('DEL', key)
-    return 1
+    return {1, stored_user_id}
 end
 
 local attempts = redis.call('HINCRBY', key, 'attempts', 1)
 if attempts >= max_attempts then
     redis.call('DEL', key)
 end
-return 0
+return {0, ''}
 """
+
+
+@dataclass(frozen=True, slots=True)
+class EmailCodeVerifyResult:
+    """验证码原子校验消费结果(携带签发时绑定的 user_id)"""
+
+    verified: bool
+    user_id: UUID | None = None
+
 
 _PURPOSE_SUBJECTS: dict[EmailCodePurpose, str] = {
     EmailCodePurpose.REGISTER: "注册验证码",
@@ -189,8 +199,8 @@ async def verify_and_consume_email_code(
     code: str,
     max_attempts: int,
     user_id: UUID | None = None,
-) -> bool:
-    """原子校验并消费验证码(仅单次有效, 错误达上限立即销毁)"""
+) -> EmailCodeVerifyResult:
+    """原子校验并消费验证码(仅单次有效, 错误达上限立即销毁, 返回签发时绑定的 user_id)"""
     normalized = normalize_email(email)
     key = _code_key(settings, purpose, normalized)
     digest = _compute_code_digest(
@@ -212,4 +222,14 @@ async def verify_and_consume_email_code(
     except _REDIS_ERRORS as exc:
         logger.warning("校验邮箱验证码失败: {}", type(exc).__name__)
         raise BusinessException(CommonApiCode.SERVICE_UNAVAILABLE, cause=exc) from exc
-    return int(result) == 1
+
+    if not isinstance(result, list) or len(result) < 2 or int(result[0]) != 1:
+        return EmailCodeVerifyResult(verified=False)
+
+    raw_user_id = str(result[1] or "")
+    if not raw_user_id:
+        return EmailCodeVerifyResult(verified=True, user_id=None)
+    try:
+        return EmailCodeVerifyResult(verified=True, user_id=UUID(raw_user_id))
+    except ValueError:
+        return EmailCodeVerifyResult(verified=False)

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
+from fastapi import BackgroundTasks
 from loguru import logger
 from redis.asyncio import Redis
 from sqlalchemy.exc import IntegrityError
@@ -103,10 +104,11 @@ async def send_public_email_code(
     mail_sender: EmailSender,
     *,
     payload: SendEmailCodeRequest,
+    background_tasks: BackgroundTasks,
     settings: Settings,
     auth_settings: AuthSettings,
 ) -> None:
-    """发送注册或找回密码验证码(发信在 DB 事务外执行, 找回密码统一响应防枚举)"""
+    """发送注册或找回密码验证码(找回密码绑定 user_id 并经 BackgroundTasks 异步投递防枚举)"""
     normalized = normalize_email(str(payload.email))
     purpose = payload.purpose
 
@@ -134,7 +136,7 @@ async def send_public_email_code(
         )
         return
 
-    # 找回密码先统一执行冷却限制, 仅对活跃且已验证邮箱真实发信, 且发信故障不暴露 503 也不清冷却
+    # 找回密码统一执行冷却后查库, 命中活跃且已验证账号时交给响应后后台任务投递(消除响应耗时差)
     await acquire_email_code_cooldown(
         redis_client,
         settings=settings,
@@ -143,18 +145,22 @@ async def send_public_email_code(
         cooldown_seconds=auth_settings.auth_email_code_cooldown_seconds,
     )
     account = await get_user_by_verified_email(session, normalized)
-    should_send = account is not None and account.status == UserStatus.ACTIVE.value
+    target_user_id = (
+        account.id if account is not None and account.status == UserStatus.ACTIVE.value else None
+    )
     await session.rollback()
-    if not should_send:
+    if target_user_id is None:
         return
 
-    await _deliver_email_code(
+    background_tasks.add_task(
+        _deliver_email_code,
         redis_client,
         mail_sender,
         settings=settings,
         auth_settings=auth_settings,
         purpose=purpose,
         email=normalized,
+        user_id=target_user_id,
         suppress_failure=True,
     )
 
@@ -167,9 +173,9 @@ async def reset_password_by_email(
     settings: Settings,
     auth_settings: AuthSettings,
 ) -> None:
-    """通过已验证邮箱验证码重置密码并撤销该账号全部活动会话"""
+    """凭绑定目标账号的已验证邮箱验证码重置密码并撤销该账号全部活动会话"""
     normalized = normalize_email(str(payload.email))
-    verified = await verify_and_consume_email_code(
+    verify_result = await verify_and_consume_email_code(
         redis_client,
         settings=settings,
         purpose=EmailCodePurpose.RESET_PASSWORD,
@@ -177,17 +183,13 @@ async def reset_password_by_email(
         code=payload.code,
         max_attempts=auth_settings.auth_email_code_max_attempts,
     )
-    if not verified:
+    if not verify_result.verified or verify_result.user_id is None:
         raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
 
     new_hash = await hash_password_async(payload.new_password)
 
-    account = await get_user_by_verified_email(session, normalized)
-    if account is None:
-        await session.rollback()
-        raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
-
-    locked = await get_user_by_id_for_update(session, account.id)
+    # 直接按验证码签发时绑定的 user_id 加锁并复核邮箱归属, 防止邮箱转移后跨账号重置
+    locked = await get_user_by_id_for_update(session, verify_result.user_id)
     if (
         locked is None
         or locked.email is None
@@ -233,12 +235,17 @@ async def send_change_email_code(
     ):
         raise BusinessException(AuthApiCode.AUTH_SESSION_INVALID)
 
-    if account.email is not None and normalize_email(account.email) == normalized:
+    if (
+        account.email is not None
+        and account.email_verified_at is not None
+        and normalize_email(account.email) == normalized
+    ):
         raise BusinessException(AuthApiCode.AUTH_EMAIL_UNCHANGED)
 
     existing = await get_user_by_email(session, normalized)
+    existing_id = existing.id if existing is not None else None
     await session.rollback()
-    if existing is not None:
+    if existing_id is not None and existing_id != user_id:
         raise BusinessException(AuthApiCode.AUTH_EMAIL_TAKEN)
 
     await acquire_email_code_cooldown(
@@ -276,13 +283,18 @@ async def change_email(
         raise BusinessException(UserApiCode.USER_NOT_FOUND)
     if account.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
-    if account.email is not None and normalize_email(account.email) == normalized:
+    if (
+        account.email is not None
+        and account.email_verified_at is not None
+        and normalize_email(account.email) == normalized
+    ):
         raise BusinessException(AuthApiCode.AUTH_EMAIL_UNCHANGED)
 
     snapshot_hash = account.password_hash
     conflict = await get_user_by_email(session, normalized)
+    conflict_id = conflict.id if conflict is not None else None
     await session.rollback()
-    if conflict is not None:
+    if conflict_id is not None and conflict_id != user_id:
         raise BusinessException(AuthApiCode.AUTH_EMAIL_TAKEN)
 
     if snapshot_hash is not None and (
@@ -291,7 +303,7 @@ async def change_email(
     ):
         raise BusinessException(AuthApiCode.AUTH_CURRENT_PASSWORD_INVALID)
 
-    verified = await verify_and_consume_email_code(
+    verify_result = await verify_and_consume_email_code(
         redis_client,
         settings=settings,
         purpose=EmailCodePurpose.CHANGE_EMAIL,
@@ -300,7 +312,7 @@ async def change_email(
         max_attempts=auth_settings.auth_email_code_max_attempts,
         user_id=user_id,
     )
-    if not verified:
+    if not verify_result.verified:
         raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
 
     locked = await get_user_by_id_for_update(session, user_id)
@@ -310,7 +322,11 @@ async def change_email(
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
     if locked.password_hash != snapshot_hash:
         raise BusinessException(AuthApiCode.AUTH_CURRENT_PASSWORD_INVALID)
-    if locked.email is not None and normalize_email(locked.email) == normalized:
+    if (
+        locked.email is not None
+        and locked.email_verified_at is not None
+        and normalize_email(locked.email) == normalized
+    ):
         raise BusinessException(AuthApiCode.AUTH_EMAIL_UNCHANGED)
 
     now = datetime.now(UTC)
