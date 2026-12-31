@@ -14,6 +14,7 @@ from yuki.core.config import Settings
 from yuki.core.mail import EmailMessage
 from yuki.core.redis import redis_key
 from yuki.modules.auth.constants import EMAIL_CODE_LENGTH, AuthApiCode, EmailCodePurpose
+from yuki.modules.users.constants import normalize_email
 
 _REDIS_ERRORS = (RedisError, OSError, TimeoutError)
 _HMAC_DOMAIN = b"yuki-auth-email-code-v1"
@@ -51,11 +52,6 @@ _PURPOSE_SUBJECTS: dict[EmailCodePurpose, str] = {
     EmailCodePurpose.RESET_PASSWORD: "重置密码验证码",
     EmailCodePurpose.CHANGE_EMAIL: "更换邮箱验证码",
 }
-
-
-def normalize_email(email: str) -> str:
-    """统一归一化邮箱地址(去空白并转小写)"""
-    return email.strip().lower()
 
 
 def _code_key(settings: Settings, purpose: EmailCodePurpose, email: str) -> str:
@@ -163,18 +159,20 @@ async def save_email_code(
         raise BusinessException(CommonApiCode.SERVICE_UNAVAILABLE, cause=exc) from exc
 
 
-async def clear_email_code_and_cooldown(
+async def clear_email_code(
     redis_client: Redis,
     *,
     settings: Settings,
     purpose: EmailCodePurpose,
     email: str,
+    clear_cooldown: bool = True,
 ) -> None:
-    """发信失败时清理刚写入的验证码与冷却键, 避免用户被误锁"""
+    """发信失败时清理刚写入的验证码键(按需决定是否同时释放冷却锁)"""
     normalized = normalize_email(email)
     keys = (
-        _code_key(settings, purpose, normalized),
-        _cooldown_key(settings, purpose, normalized),
+        (_code_key(settings, purpose, normalized), _cooldown_key(settings, purpose, normalized))
+        if clear_cooldown
+        else (_code_key(settings, purpose, normalized),)
     )
     try:
         await redis_client.delete(*keys)

@@ -17,13 +17,14 @@ from yuki.modules.auth.constants import (
     PASSWORD_MIN_LENGTH,
     PASSWORD_PATTERN,
 )
-from yuki.modules.auth.email_code_store import normalize_email
 from yuki.modules.users.constants import (
     EMAIL_MAX_LENGTH,
+    UQ_USER_ACCOUNTS_LOWER_EMAIL,
     USERNAME_MAX_LENGTH,
     USERNAME_MIN_LENGTH,
     USERNAME_PATTERN,
     UserStatus,
+    normalize_email,
 )
 from yuki.modules.users.models import UserAccount
 from yuki.modules.users.repository import (
@@ -35,7 +36,6 @@ from yuki.modules.users.repository import (
 _USERNAME_RE = re.compile(USERNAME_PATTERN)
 _PASSWORD_RE = re.compile(PASSWORD_PATTERN)
 _EMAIL_ADAPTER = TypeAdapter(EmailStr)
-_CONSTRAINT_LOWER_EMAIL = "uq_user_accounts_lower_email"
 
 
 def _validate_optional_email(raw_email: str | None) -> str | None:
@@ -56,7 +56,7 @@ def _validate_credentials(username: str, password: str) -> None:
         not (USERNAME_MIN_LENGTH <= len(username) <= USERNAME_MAX_LENGTH)
         or _USERNAME_RE.fullmatch(username) is None
     ):
-        raise ValueError("用户名须为 3-32 位英文字母、数字或常见半角符号")
+        raise ValueError("用户名须为 3-32 位英文字母、数字或 _.-+ (不含 @ 与空白)")
     if (
         not (PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH)
         or _PASSWORD_RE.fullmatch(password) is None
@@ -101,7 +101,7 @@ async def create_admin_account(
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
-        if _CONSTRAINT_LOWER_EMAIL in str(exc.orig or exc):
+        if UQ_USER_ACCOUNTS_LOWER_EMAIL in str(exc.orig or exc):
             raise ValueError(f"邮箱已存在, 拒绝覆写: {normalized_email}") from exc
         raise ValueError(f"用户名已存在, 拒绝覆写: {clean_username}") from exc
 
@@ -145,7 +145,9 @@ def _build_parser() -> argparse.ArgumentParser:
     admin_parser.add_argument("--username", default=None, help="管理员用户名")
     admin_parser.add_argument("--password", default=None, help="管理员密码(省略时交互式安全输入)")
     admin_parser.add_argument("--display-name", default=None, help="展示名称")
-    admin_parser.add_argument("--email", default=None, help="可选联系邮箱")
+    admin_parser.add_argument(
+        "--email", default=None, help="可选登录邮箱(提供时查重并自动标记为已验证)"
+    )
     return parser
 
 

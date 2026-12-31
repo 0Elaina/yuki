@@ -8,7 +8,11 @@ from uuid_utils import uuid7
 
 from yuki.core.database import Base
 from yuki.core.security import AccountType, Role
-from yuki.modules.users.constants import UserStatus
+from yuki.modules.users.constants import (
+    UQ_USER_ACCOUNTS_LOWER_EMAIL,
+    UQ_USER_ACCOUNTS_LOWER_USERNAME,
+    UserStatus,
+)
 
 
 class UserAccount(Base):
@@ -16,9 +20,9 @@ class UserAccount(Base):
 
     __tablename__ = "user_accounts"
     __table_args__ = (
-        Index("uq_user_accounts_lower_username", text("lower(username)"), unique=True),
+        Index(UQ_USER_ACCOUNTS_LOWER_USERNAME, text("lower(username)"), unique=True),
         Index(
-            "uq_user_accounts_lower_email",
+            UQ_USER_ACCOUNTS_LOWER_EMAIL,
             text("lower(email)"),
             unique=True,
             postgresql_where=text("email IS NOT NULL"),

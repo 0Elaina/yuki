@@ -6,17 +6,21 @@ import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from tests.conftest import CaptureMailSender
 
+from tests.conftest import CaptureMailSender
 from yuki.cli import create_admin_account
 from yuki.common.exceptions import BusinessException
 from yuki.core.config import AppEnv, Settings
-from yuki.core.security import AccountType, AuthTransport, Role, decode_access_token
+from yuki.core.security import AccountType, AuthTransport, Role, decode_access_token, hash_password
 from yuki.modules.auth import service as auth_service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
 from yuki.modules.auth.schemas import ChangePasswordRequest, LoginRequest
 from yuki.modules.users.constants import UserStatus
-from yuki.modules.users.repository import get_user_by_email, get_user_by_username
+from yuki.modules.users.repository import (
+    create_user_account,
+    get_user_by_email,
+    get_user_by_username,
+)
 
 
 async def _register_by_email(
@@ -205,6 +209,69 @@ async def test_email_code_cooldown_max_attempts_and_delivery_failure_rollback(
         assert r_burned.json()["code"] == "AUTH_EMAIL_CODE_INVALID"
     finally:
         pg_app.dependency_overrides.clear()
+
+
+async def test_unverified_email_rejected_and_reset_password_suppresses_delivery_failure(
+    pg_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    # 1. 未验证邮箱不可用于邮箱登录与找回密码, 但账号仍可通过用户名登录
+    async with db_session_factory() as session:
+        await create_user_account(
+            session,
+            username="unverified_user",
+            display_name="Unverified",
+            email="unverified@example.com",
+            email_verified_at=None,
+            password_hash=hash_password("Pass@2026!"),
+        )
+        await session.commit()
+
+    r_unverified_login = await pg_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "unverified@example.com", "password": "Pass@2026!"},
+    )
+    assert r_unverified_login.status_code == 401
+    assert r_unverified_login.json()["code"] == "AUTH_INVALID_CREDENTIALS"
+
+    assert (
+        await pg_client.post(
+            "/api/v1/auth/login",
+            json={"identifier": "unverified_user", "password": "Pass@2026!"},
+        )
+    ).status_code == 200
+
+    before_msgs = len(mail_sender.messages)
+    r_unverified_reset = await pg_client.post(
+        "/api/v1/auth/email-codes",
+        json={"email": "unverified@example.com", "purpose": "reset_password"},
+    )
+    assert r_unverified_reset.status_code == 200
+    assert len(mail_sender.messages) == before_msgs
+
+    # 2. 已验证账号在找回密码通道故障时仍返回 200 且保留冷却(与不存在邮箱行为一致, 防枚举)
+    r_reg = await _register_by_email(
+        pg_client,
+        mail_sender,
+        email="verified.reset@example.com",
+        password="Pass@2026!",
+    )
+    assert r_reg.status_code == 200
+
+    mail_sender.fail_next = True
+    r_reset_fail = await pg_client.post(
+        "/api/v1/auth/email-codes",
+        json={"email": "verified.reset@example.com", "purpose": "reset_password"},
+    )
+    assert r_reset_fail.status_code == 200
+
+    r_reset_cd = await pg_client.post(
+        "/api/v1/auth/email-codes",
+        json={"email": "verified.reset@example.com", "purpose": "reset_password"},
+    )
+    assert r_reset_cd.status_code == 429
+    assert r_reset_cd.json()["code"] == "AUTH_EMAIL_CODE_COOLDOWN"
 
 
 async def test_cookie_transport_refresh_rotation_and_reuse_detection(
@@ -472,6 +539,12 @@ async def test_disabled_account_registration_toggle_and_admin_cli(
                 username="SecondAdmin",
                 password="AdminPass!2026",
                 email="OWNER@example.com",
+            )
+        with pytest.raises(ValueError, match="不含 @"):
+            await create_admin_account(
+                session,
+                username="bad@admin",
+                password="AdminPass!2026",
             )
 
     # 2. 管理员既可用短用户名登录, 也可用邮箱登录

@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yuki.core.security import AccountType, Role
-from yuki.modules.users.constants import UserStatus
+from yuki.modules.users.constants import UserStatus, normalize_email
 from yuki.modules.users.models import UserAccount
 
 
@@ -36,19 +36,27 @@ async def get_user_by_username(session: AsyncSession, username: str) -> UserAcco
 
 
 async def get_user_by_email(session: AsyncSession, email: str) -> UserAccount | None:
-    """按大小写不敏感邮箱查询用户账号"""
-    stmt = select(UserAccount).where(func.lower(UserAccount.email) == email.strip().lower())
+    """按大小写不敏感邮箱查询用户账号(用于唯一性查重)"""
+    stmt = select(UserAccount).where(func.lower(UserAccount.email) == normalize_email(email))
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+async def get_user_by_verified_email(session: AsyncSession, email: str) -> UserAccount | None:
+    """按大小写不敏感已验证邮箱查询用户账号(仅接受 email_verified_at 非空记录)"""
+    stmt = select(UserAccount).where(
+        func.lower(UserAccount.email) == normalize_email(email),
+        UserAccount.email_verified_at.is_not(None),
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
 
 async def get_user_by_identifier(session: AsyncSession, identifier: str) -> UserAccount | None:
-    """按邮箱或用户名查询用户账号(含 @ 优先匹配邮箱, 未命中再回退用户名)"""
+    """按登录标识查询账号(用户名不含 @, 含 @ 仅匹配已验证邮箱, 否则匹配用户名)"""
     cleaned = identifier.strip()
     if "@" in cleaned:
-        account = await get_user_by_email(session, cleaned)
-        if account is not None:
-            return account
+        return await get_user_by_verified_email(session, cleaned)
     return await get_user_by_username(session, cleaned)
 
 
@@ -66,7 +74,7 @@ async def create_user_account(
     status: UserStatus = UserStatus.ACTIVE,
 ) -> UserAccount:
     """新建用户账号记录并 flush 获取主键与服务端默认时间"""
-    normalized_email = email.strip().lower() if email else None
+    normalized_email = normalize_email(email) if email else None
     account = UserAccount(
         username=username,
         display_name=display_name,

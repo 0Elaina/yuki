@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
+from loguru import logger
 from redis.asyncio import Redis
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,9 +15,8 @@ from yuki.modules.auth.constants import AuthApiCode, EmailCodePurpose
 from yuki.modules.auth.email_code_store import (
     acquire_email_code_cooldown,
     build_verification_email,
-    clear_email_code_and_cooldown,
+    clear_email_code,
     generate_numeric_code,
-    normalize_email,
     save_email_code,
     verify_and_consume_email_code,
 )
@@ -32,14 +32,18 @@ from yuki.modules.auth.schemas import (
     SendEmailCodeRequest,
 )
 from yuki.modules.auth.service import require_active_session_for_update
-from yuki.modules.users.constants import UserApiCode, UserStatus
+from yuki.modules.users.constants import (
+    UQ_USER_ACCOUNTS_LOWER_EMAIL,
+    UserApiCode,
+    UserStatus,
+    normalize_email,
+)
 from yuki.modules.users.repository import (
     get_user_by_email,
     get_user_by_id,
     get_user_by_id_for_update,
+    get_user_by_verified_email,
 )
-
-_CONSTRAINT_LOWER_EMAIL = "uq_user_accounts_lower_email"
 
 
 async def _deliver_email_code(
@@ -51,17 +55,25 @@ async def _deliver_email_code(
     purpose: EmailCodePurpose,
     email: str,
     user_id: UUID | None = None,
+    suppress_failure: bool = False,
 ) -> None:
     code = generate_numeric_code()
-    await save_email_code(
-        redis_client,
-        settings=settings,
-        purpose=purpose,
-        email=email,
-        code=code,
-        ttl_seconds=auth_settings.auth_email_code_ttl_seconds,
-        user_id=user_id,
-    )
+    try:
+        await save_email_code(
+            redis_client,
+            settings=settings,
+            purpose=purpose,
+            email=email,
+            code=code,
+            ttl_seconds=auth_settings.auth_email_code_ttl_seconds,
+            user_id=user_id,
+        )
+    except BusinessException:
+        if suppress_failure:
+            logger.warning("找回密码写入验证码失败, 已静默抑制以防止邮箱枚举")
+            return
+        raise
+
     message = build_verification_email(
         app_name=settings.app_name,
         to_email=email,
@@ -72,12 +84,16 @@ async def _deliver_email_code(
     try:
         await mail_sender.send(message)
     except MailDeliveryError as exc:
-        await clear_email_code_and_cooldown(
+        await clear_email_code(
             redis_client,
             settings=settings,
             purpose=purpose,
             email=email,
+            clear_cooldown=not suppress_failure,
         )
+        if suppress_failure:
+            logger.warning("找回密码邮件投递失败, 已保留冷却并统一响应防枚举")
+            return
         raise BusinessException(AuthApiCode.AUTH_EMAIL_SEND_FAILED, cause=exc) from exc
 
 
@@ -118,7 +134,7 @@ async def send_public_email_code(
         )
         return
 
-    # 找回密码先统一执行冷却限制, 避免通过 429 差异反推邮箱是否已注册
+    # 找回密码先统一执行冷却限制, 仅对活跃且已验证邮箱真实发信, 且发信故障不暴露 503 也不清冷却
     await acquire_email_code_cooldown(
         redis_client,
         settings=settings,
@@ -126,7 +142,7 @@ async def send_public_email_code(
         email=normalized,
         cooldown_seconds=auth_settings.auth_email_code_cooldown_seconds,
     )
-    account = await get_user_by_email(session, normalized)
+    account = await get_user_by_verified_email(session, normalized)
     should_send = account is not None and account.status == UserStatus.ACTIVE.value
     await session.rollback()
     if not should_send:
@@ -139,6 +155,7 @@ async def send_public_email_code(
         auth_settings=auth_settings,
         purpose=purpose,
         email=normalized,
+        suppress_failure=True,
     )
 
 
@@ -150,7 +167,7 @@ async def reset_password_by_email(
     settings: Settings,
     auth_settings: AuthSettings,
 ) -> None:
-    """通过邮箱验证码重置密码并撤销该账号全部活动会话"""
+    """通过已验证邮箱验证码重置密码并撤销该账号全部活动会话"""
     normalized = normalize_email(str(payload.email))
     verified = await verify_and_consume_email_code(
         redis_client,
@@ -165,13 +182,18 @@ async def reset_password_by_email(
 
     new_hash = await hash_password_async(payload.new_password)
 
-    account = await get_user_by_email(session, normalized)
+    account = await get_user_by_verified_email(session, normalized)
     if account is None:
         await session.rollback()
         raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
 
     locked = await get_user_by_id_for_update(session, account.id)
-    if locked is None or locked.email is None or normalize_email(locked.email) != normalized:
+    if (
+        locked is None
+        or locked.email is None
+        or locked.email_verified_at is None
+        or normalize_email(locked.email) != normalized
+    ):
         raise BusinessException(AuthApiCode.AUTH_EMAIL_CODE_INVALID)
     if locked.status != UserStatus.ACTIVE.value:
         raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED)
@@ -312,6 +334,6 @@ async def change_email(
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
-        if _CONSTRAINT_LOWER_EMAIL in str(exc.orig or exc):
+        if UQ_USER_ACCOUNTS_LOWER_EMAIL in str(exc.orig or exc):
             raise BusinessException(AuthApiCode.AUTH_EMAIL_TAKEN, cause=exc) from exc
         raise

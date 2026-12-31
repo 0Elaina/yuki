@@ -33,7 +33,7 @@
 
 ## POST /api/v1/auth/email-codes
 
-向目标邮箱发送 6 位数字验证码（仅支持注册与找回密码；找回密码场景统一返回成功并同样施加冷却防邮箱枚举）。
+向目标邮箱发送 6 位数字验证码（仅支持注册与找回密码；找回密码场景仅对活跃且已验证邮箱发信，发信故障时记录日志并保留冷却统一返回成功以防邮箱枚举）。
 
 **请求参数**
 
@@ -130,7 +130,7 @@ C 端普通用户与 B 端管理员共用同一密码登录入口，支持邮箱
 
 | 字段 | 类型 | 位置(body/query/path/header) | 必填 | 说明（枚举须写全映射） |
 | --- | --- | --- | --- | --- |
-| identifier | string | body | ✅ | 登录邮箱或用户名（忽略大小写匹配） |
+| identifier | string | body | ✅ | 登录已验证邮箱（含 `@`）或用户名（不含 `@`），忽略大小写匹配 |
 | password | string | body | ✅ | 登录密码 |
 | token_transport | string | body | ❌ | 刷新令牌载体，默认 `body`（`cookie`: 下发 HttpOnly Cookie 且响应体 `refresh_token` 为 `null`，`body`: 响应体返回） |
 

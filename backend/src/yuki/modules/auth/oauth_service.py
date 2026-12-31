@@ -11,7 +11,6 @@ from yuki.core.config import Settings
 from yuki.core.security import AccountType, Role
 from yuki.modules.auth.config import AuthSettings, OAuthCredentials
 from yuki.modules.auth.constants import AuthApiCode, OAuthMode, OAuthProvider
-from yuki.modules.auth.email_code_store import normalize_email
 from yuki.modules.auth.identity_repository import (
     create_identity,
     delete_identity,
@@ -58,8 +57,11 @@ from yuki.modules.auth.username_gen import (
 )
 from yuki.modules.users.constants import (
     DISPLAY_NAME_MAX_LENGTH,
+    UQ_USER_ACCOUNTS_LOWER_EMAIL,
+    UQ_USER_ACCOUNTS_LOWER_USERNAME,
     UserApiCode,
     UserStatus,
+    normalize_email,
 )
 from yuki.modules.users.repository import (
     create_user_account,
@@ -70,8 +72,6 @@ from yuki.modules.users.repository import (
 
 _CONSTRAINT_USER_PROVIDER = "uq_user_identities_user_provider"
 _CONSTRAINT_PROVIDER_UID = "uq_user_identities_provider_uid"
-_CONSTRAINT_LOWER_EMAIL = "uq_user_accounts_lower_email"
-_CONSTRAINT_LOWER_USERNAME = "uq_user_accounts_lower_username"
 
 
 def _require_credentials(provider: OAuthProvider, auth_settings: AuthSettings) -> OAuthCredentials:
@@ -260,9 +260,9 @@ async def _resolve_or_create_oauth_account(
                     raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED) from None
                 return user_id, identity_id
             err_text = str(exc.orig or exc)
-            if _CONSTRAINT_LOWER_EMAIL in err_text:
+            if UQ_USER_ACCOUNTS_LOWER_EMAIL in err_text:
                 raise BusinessException(AuthApiCode.AUTH_OAUTH_EMAIL_CONFLICT, cause=exc) from exc
-            if _CONSTRAINT_LOWER_USERNAME in err_text:
+            if UQ_USER_ACCOUNTS_LOWER_USERNAME in err_text:
                 continue
             raise
 

@@ -25,10 +25,10 @@
 ### 登录与注册方式
 
 - **邮箱验证码注册、双标识登录与自助找回密码**：
-  - 公开注册统一采用「邮箱 + 6 位数字邮箱验证码 + 密码」流程（验证码存于 Redis，仅存加盐摘要，默认 10 分钟有效、60 秒冷却、单码最多输错 5 次即作废）；注册成功后由后端从邮箱前缀自动清洗生成全局唯一的 ASCII 用户名（`LOWER(username)` 唯一），同时写入 `email_verified_at` 并直接创建会话返回令牌；公共邮件底座支持标准 `smtp`（`aiosmtplib`）、`resend` HTTP API 及开发态 `console`（生产环境禁用 `console`）
-  - 登录接口接收 `identifier` + `password`，同时支持 **邮箱或用户名**（均忽略大小写）；密码（8-128 位）仅允许英文字母、数字与常见半角可见符号（不含空白与非 ASCII），经 Argon2 哈希存储
-  - 支持通过邮箱验证码自助重置密码（发码接口对不存在或禁用邮箱统一返回成功且同样执行冷却限制以防邮箱枚举；重置成功后在账号行锁内更新密码并撤销该账号全部活动会话）
-  - 首位 `admin` 账号通过命令行 `python -m yuki.cli create-admin` 幂等初始化（`--username`、`--password` 必填，`--email` 可选且传入时查重并标记已验证），不暴露公网引导接口，日常可用短用户名或邮箱登录
+  - 公开注册统一采用「邮箱 + 6 位数字邮箱验证码 + 密码」流程（验证码存于 Redis，仅存加盐摘要，默认 10 分钟有效、60 秒冷却、单码最多输错 5 次即作废）；注册成功后由后端从邮箱前缀自动清洗生成全局唯一的 ASCII 用户名（`LOWER(username)` 唯一，仅允许字母、数字与 `_.-+`，不含 `@` 与空白，与邮箱命名空间彻底隔离），同时写入 `email_verified_at` 并直接创建会话返回令牌；公共邮件底座支持标准 `smtp`（`aiosmtplib`）、`resend` HTTP API 及开发态 `console`（生产环境禁用 `console`）
+  - 登录接口接收 `identifier` + `password`，含 `@` 时仅匹配已验证邮箱（`email_verified_at` 非空），否则匹配用户名（均忽略大小写）；密码（8-128 位）仅允许英文字母、数字与常见半角可见符号（不含空白与非 ASCII），经 Argon2 哈希存储
+  - 支持通过已验证邮箱验证码自助重置密码（发码接口对不存在、未验证或禁用邮箱及发信通道故障均统一返回成功并保留冷却限制以防邮箱枚举；重置成功后在账号行锁内更新密码并撤销该账号全部活动会话）
+  - 首位 `admin` 账号通过命令行 `python -m yuki.cli create-admin` 幂等初始化（`--username`、`--password` 支持传参或省略后交互式输入，`--email` 可选且传入时查重并标记已验证），不暴露公网引导接口，日常可用短用户名或已验证邮箱登录
 - **Google / GitHub OAuth**：
   - 提供公开平台发现接口（按实际配置返回已启用平台）；登录与手动绑定统一通过 `POST` 接口传入客户端 S256 PKCE `code_challenge` 并返回带上游 PKCE 的 `authorize_url`（避免 URL 携带访问令牌，同时防止 Android Scheme / 桌面 Loopback 回调被截获），`redirect_uri` 严格校验 Web 来源白名单、Android 自定义 Scheme 及 RFC 8252 桌面 Loopback（`127.0.0.1` / `[::1]` 端口 `1024-65535`）
   - 回调在数据库事务外换取第三方资料并校验第三方邮箱验证状态（Google 检查 `email_verified=true`；GitHub 统一查询 `/user/emails` 取 `primary=true` 且 `verified=true` 的主邮箱），严格按 `(provider, provider_user_id)` 精确匹配 `user_identities`，不自动合并已有账号

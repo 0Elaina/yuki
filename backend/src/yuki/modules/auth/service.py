@@ -22,7 +22,7 @@ from yuki.core.security import (
 )
 from yuki.modules.auth.config import AuthSettings
 from yuki.modules.auth.constants import AuthApiCode, EmailCodePurpose
-from yuki.modules.auth.email_code_store import normalize_email, verify_and_consume_email_code
+from yuki.modules.auth.email_code_store import verify_and_consume_email_code
 from yuki.modules.auth.repository import (
     create_auth_session,
     get_session_by_id_for_update,
@@ -43,7 +43,13 @@ from yuki.modules.auth.username_gen import (
     build_base_username,
     with_random_suffix,
 )
-from yuki.modules.users.constants import UserApiCode, UserStatus
+from yuki.modules.users.constants import (
+    UQ_USER_ACCOUNTS_LOWER_EMAIL,
+    UQ_USER_ACCOUNTS_LOWER_USERNAME,
+    UserApiCode,
+    UserStatus,
+    normalize_email,
+)
 from yuki.modules.users.models import UserAccount
 from yuki.modules.users.repository import (
     create_user_account,
@@ -53,9 +59,6 @@ from yuki.modules.users.repository import (
     get_user_by_identifier,
 )
 from yuki.modules.users.schemas import UserProfileResponse
-
-_CONSTRAINT_LOWER_EMAIL = "uq_user_accounts_lower_email"
-_CONSTRAINT_LOWER_USERNAME = "uq_user_accounts_lower_username"
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,9 +192,9 @@ async def register_account(
         except IntegrityError as exc:
             await session.rollback()
             err_text = str(exc.orig or exc)
-            if _CONSTRAINT_LOWER_EMAIL in err_text:
+            if UQ_USER_ACCOUNTS_LOWER_EMAIL in err_text:
                 raise BusinessException(AuthApiCode.AUTH_EMAIL_TAKEN, cause=exc) from exc
-            if _CONSTRAINT_LOWER_USERNAME in err_text:
+            if UQ_USER_ACCOUNTS_LOWER_USERNAME in err_text:
                 continue
             raise
 
