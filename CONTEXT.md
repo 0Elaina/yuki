@@ -6,7 +6,7 @@
 
 ## 技术栈总览
 
-- **后端（`backend/`）**：Python 3.12、FastAPI、uv、SQLAlchemy 2.0（async）、asyncpg、Alembic、Taskiq（Redis Worker 与定时调度）、PyJWT、pwdlib（Argon2）、Authlib、cryptography（AES-GCM）、aioboto3、loguru、limits、tenacity、orjson、filetype、email-validator、httpx、fastapi-pagination、asgi-correlation-id、uuid-utils（UUIDv7）
+- **后端（`backend/`）**：Python 3.12、FastAPI、uv、SQLAlchemy 2.0（async）、asyncpg、Alembic、Taskiq（Redis Worker 与定时调度）、PyJWT、pwdlib（Argon2）、Authlib、cryptography（AES-GCM）、aioboto3、aiosmtplib、loguru、limits、tenacity、orjson、filetype、email-validator、httpx、fastapi-pagination、asgi-correlation-id、uuid-utils（UUIDv7）
 - **外部 AI 与语音 SDK**：openai、google-genai、fish-audio-sdk
 - **媒体与文档引擎**：FFmpeg、Pandoc（pypandoc）、PyMuPDF（pymupdf4llm）、Pillow、WeasyPrint、markdown-it-py
 - **后端开发工具链**：ruff、basedpyright、pytest、pytest-asyncio
@@ -30,7 +30,7 @@
 
 - **账号类型与角色命名**：账号体系由 `account_type`（`user` / `admin`，划分 C 端与 B 端）与互斥单角色 `role`（初期同样为 `user` / `admin`，不设 `superadmin` 三级体系）共同构成，另含未登录游客；权限控制收口于路由与鉴权依赖层，业务服务与接口路径不混入角色词
 - **无状态认证与会话**：Access Token 为纯无状态 JWT；Refresh Token 同为 JWT，持久化表 `auth_sessions` 仅存刷新令牌 `jti` 与会话元数据，不存令牌原文
-- **账号与 OAuth**：`user_accounts` 存储主账号，`user_identities` 存储第三方 OAuth 身份；暂不接邮件服务，密码注册邮箱可选；Google / GitHub OAuth 严格按 `(provider, provider_user_id)` 匹配，不按未验证邮箱自动合并，多登录方式通过登录后手动绑定/解绑维护
+- **账号、邮箱认证与 OAuth**：`user_accounts` 存储主账号（`LOWER(username)` 全局唯一、`LOWER(email) WHERE email IS NOT NULL` 部分唯一，并记录 `email_verified_at`），`user_identities` 存储第三方 OAuth 身份；公开注册采用 6 位邮箱验证码并由后端自动生成唯一 `username`，登录同时支持邮箱或用户名，支持自助邮箱找回密码与登录后验证码换绑邮箱（发信底座支持 `smtp` / `resend` 及开发态 `console`）；Google / GitHub OAuth 严格按 `(provider, provider_user_id)` 匹配且不自动合并账号，首次建号若第三方已验证邮箱与站内冲突则拒绝建号并引导原账号登录后手动绑定
 - **跨端契约统一**：所有业务接口全端统一走 `Authorization: Bearer` 认证；认证刷新链路在单套接口内通过请求体显式传入 `token_transport`（`cookie` / `body`）决定刷新令牌载体（Web 走 `HttpOnly` Cookie，Flutter 走 JSON Body），且响应体回显 `token_transport` 字段；OAuth 回调统一经后端短效一次性授权码（Redis）换取 JWT，兼容 Web、Android Deep Link 与桌面端 Loopback
 - **RustFS 两桶与预签名直传**：文件上传下载统一走 S3 预签名 URL 直传，后端负责鉴权、配额、签发与元数据校验；公开桶（读公开、写预签名）承接图床外链与头像，私有桶（读写预签名）承接受控文件并在 `temp/` 前缀启用生命周期自动清理
 - **BYOK 安全边界**：第三方 AI/媒体 API 均由用户自带 Key（BYOK）；登录用户可经 AES-GCM 加密托管实现跨端同步且永不回传明文，亦支持单次请求临时透传不落库；自定义外部端点统一经 `core/net.py` 执行 SSRF 地址校验

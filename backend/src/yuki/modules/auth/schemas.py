@@ -7,28 +7,38 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from yuki.common.schemas import BaseSchema
 from yuki.core.security import AuthTransport
 from yuki.modules.auth.constants import (
+    EMAIL_CODE_LENGTH,
+    EMAIL_CODE_PATTERN,
     PASSWORD_MAX_LENGTH,
     PASSWORD_MIN_LENGTH,
     PASSWORD_PATTERN,
+    EmailCodePurpose,
 )
-from yuki.modules.users.constants import (
-    DISPLAY_NAME_MAX_LENGTH,
-    EMAIL_MAX_LENGTH,
-    USERNAME_MAX_LENGTH,
-    USERNAME_MIN_LENGTH,
-    USERNAME_PATTERN,
-)
+from yuki.modules.users.constants import DISPLAY_NAME_MAX_LENGTH, EMAIL_MAX_LENGTH
 from yuki.modules.users.schemas import UserProfileResponse
 
 
-class RegisterRequest(BaseModel):
-    """用户名密码注册请求"""
+class SendEmailCodeRequest(BaseModel):
+    """公开场景发送邮箱验证码请求(仅限注册与找回密码)"""
 
-    username: str = Field(
-        min_length=USERNAME_MIN_LENGTH,
-        max_length=USERNAME_MAX_LENGTH,
-        pattern=USERNAME_PATTERN,
-        description="登录用户名(3-32 位, 仅英文字母、数字与常见半角符号)",
+    email: EmailStr = Field(max_length=EMAIL_MAX_LENGTH, description="目标邮箱地址")
+    purpose: Literal[EmailCodePurpose.REGISTER, EmailCodePurpose.RESET_PASSWORD] = Field(
+        description="验证码用途(register 或 reset_password)"
+    )
+
+
+class RegisterRequest(BaseModel):
+    """邮箱验证码注册请求(用户名由后端自动生成)"""
+
+    email: EmailStr = Field(
+        max_length=EMAIL_MAX_LENGTH,
+        description="注册邮箱",
+    )
+    code: str = Field(
+        min_length=EMAIL_CODE_LENGTH,
+        max_length=EMAIL_CODE_LENGTH,
+        pattern=EMAIL_CODE_PATTERN,
+        description="6 位数字邮箱验证码",
     )
     password: str = Field(
         min_length=PASSWORD_MIN_LENGTH,
@@ -40,12 +50,7 @@ class RegisterRequest(BaseModel):
         default=None,
         min_length=1,
         max_length=DISPLAY_NAME_MAX_LENGTH,
-        description="展示名称(省略时默认与用户名相同)",
-    )
-    email: EmailStr | None = Field(
-        default=None,
-        max_length=EMAIL_MAX_LENGTH,
-        description="可选联系邮箱",
+        description="展示名称(省略时默认取邮箱前缀)",
     )
     token_transport: AuthTransport = Field(
         default=AuthTransport.BODY,
@@ -64,12 +69,12 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    """用户名密码登录请求"""
+    """邮箱或用户名密码登录请求"""
 
-    username: str = Field(
+    identifier: str = Field(
         min_length=1,
-        max_length=64,
-        description="登录用户名(忽略大小写匹配)",
+        max_length=EMAIL_MAX_LENGTH,
+        description="登录邮箱或用户名(忽略大小写匹配)",
     )
     password: str = Field(
         min_length=1,
@@ -81,12 +86,12 @@ class LoginRequest(BaseModel):
         description="刷新令牌载体(cookie 或 body)",
     )
 
-    @field_validator("username")
+    @field_validator("identifier")
     @classmethod
-    def _strip_username(cls, value: str) -> str:
+    def _strip_identifier(cls, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("用户名不能为空")
+            raise ValueError("登录账号不能为空")
         return cleaned
 
 
@@ -118,6 +123,48 @@ class ChangePasswordRequest(BaseModel):
         max_length=PASSWORD_MAX_LENGTH,
         pattern=PASSWORD_PATTERN,
         description="新密码(8-128 位, 仅英文字母、数字与常见半角符号)",
+    )
+
+
+class ResetPasswordRequest(BaseModel):
+    """通过邮箱验证码自助重置密码请求"""
+
+    email: EmailStr = Field(max_length=EMAIL_MAX_LENGTH, description="账号绑定邮箱")
+    code: str = Field(
+        min_length=EMAIL_CODE_LENGTH,
+        max_length=EMAIL_CODE_LENGTH,
+        pattern=EMAIL_CODE_PATTERN,
+        description="6 位数字邮箱验证码",
+    )
+    new_password: str = Field(
+        min_length=PASSWORD_MIN_LENGTH,
+        max_length=PASSWORD_MAX_LENGTH,
+        pattern=PASSWORD_PATTERN,
+        description="新密码(8-128 位, 仅英文字母、数字与常见半角符号)",
+    )
+
+
+class SendChangeEmailCodeRequest(BaseModel):
+    """已登录用户发送绑定/换绑邮箱验证码请求"""
+
+    new_email: EmailStr = Field(max_length=EMAIL_MAX_LENGTH, description="待绑定或更换的新邮箱")
+
+
+class ChangeEmailRequest(BaseModel):
+    """已登录用户确认绑定/换绑邮箱请求"""
+
+    new_email: EmailStr = Field(max_length=EMAIL_MAX_LENGTH, description="待绑定或更换的新邮箱")
+    code: str = Field(
+        min_length=EMAIL_CODE_LENGTH,
+        max_length=EMAIL_CODE_LENGTH,
+        pattern=EMAIL_CODE_PATTERN,
+        description="6 位数字邮箱验证码",
+    )
+    current_password: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=PASSWORD_MAX_LENGTH,
+        description="当前密码(已设置密码的账号必填)",
     )
 
 

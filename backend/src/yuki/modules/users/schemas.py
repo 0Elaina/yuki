@@ -4,14 +4,13 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Self
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, HttpUrl, field_validator, model_validator
+from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
 
 from yuki.common.schemas import BaseSchema
 from yuki.core.security import AccountType, Role
 from yuki.modules.users.constants import (
     AVATAR_URL_MAX_LENGTH,
     DISPLAY_NAME_MAX_LENGTH,
-    EMAIL_MAX_LENGTH,
     UserStatus,
 )
 
@@ -26,6 +25,7 @@ class UserProfileResponse(BaseSchema):
     username: str
     display_name: str
     email: str | None
+    email_verified_at: datetime | None
     avatar_url: str | None
     account_type: AccountType
     role: Role
@@ -41,6 +41,7 @@ class UserProfileResponse(BaseSchema):
             username=account.username,
             display_name=account.display_name,
             email=account.email,
+            email_verified_at=account.email_verified_at,
             avatar_url=account.avatar_url,
             account_type=AccountType(account.account_type),
             role=Role(account.role),
@@ -59,11 +60,6 @@ class UpdateProfileRequest(BaseModel):
         min_length=1,
         max_length=DISPLAY_NAME_MAX_LENGTH,
         description="展示名称",
-    )
-    email: EmailStr | None = Field(
-        default=None,
-        max_length=EMAIL_MAX_LENGTH,
-        description="联系邮箱(传 null 可清空)",
     )
     avatar_url: HttpUrl | None = Field(
         default=None,

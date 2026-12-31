@@ -8,10 +8,12 @@ from yuki.common.response import ApiResponse
 from yuki.core.config import Settings
 from yuki.core.database import DbSession
 from yuki.core.rate_limit import default_client_ip, enforce_rate_limit, rate_limit
+from yuki.core.redis import RedisClient
 from yuki.core.security import AuthTransport
 from yuki.modules.auth import service
 from yuki.modules.auth.config import AuthSettings, get_auth_settings
 from yuki.modules.auth.cookies import clear_refresh_cookie, set_refresh_cookie
+from yuki.modules.auth.email_router import router as email_router
 from yuki.modules.auth.oauth_router import router as oauth_router
 from yuki.modules.auth.schemas import (
     AuthTokenResponse,
@@ -29,7 +31,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.post(
     "/register",
-    summary="用户名密码注册并登录",
+    summary="邮箱验证码注册并登录",
     dependencies=[
         Depends(
             rate_limit(
@@ -45,11 +47,13 @@ async def register(
     request: Request,
     response: Response,
     session: DbSession,
+    redis_client: RedisClient,
     settings: Annotated[Settings, Depends(get_app_settings)],
     auth_settings: Annotated[AuthSettings, Depends(get_auth_settings)],
 ) -> ApiResponse[AuthTokenResponse]:
     result = await service.register_account(
         session,
+        redis_client,
         payload=payload,
         settings=settings,
         auth_settings=auth_settings,
@@ -63,7 +67,7 @@ async def register(
 
 @router.post(
     "/login",
-    summary="用户名密码登录",
+    summary="邮箱或用户名密码登录",
     dependencies=[
         Depends(
             rate_limit(
@@ -206,4 +210,5 @@ async def update_password(
     return ApiResponse.success()
 
 
+router.include_router(email_router)
 router.include_router(oauth_router)

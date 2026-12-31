@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from tests.conftest import CaptureMailSender
 from yuki.common.exceptions import BusinessException
 from yuki.core.config import AppEnv, Settings
 from yuki.core.security import decode_access_token
@@ -25,7 +26,7 @@ from yuki.modules.auth.oauth_client import (
 from yuki.modules.auth.oauth_schemas import OAuthBindConfirmRequest
 from yuki.modules.auth.oauth_store import OAuthBindTicketPayload, save_oauth_bind_ticket
 from yuki.modules.users.constants import UserStatus
-from yuki.modules.users.repository import get_user_by_username
+from yuki.modules.users.repository import get_user_by_email
 
 
 def _oauth_auth_settings(*, registration_enabled: bool = True) -> AuthSettings:
@@ -121,7 +122,86 @@ async def test_fetch_oauth_profile_real_authlib_httpx2_and_timeout() -> None:
     assert profile.provider_user_id == "9001"
     assert profile.username == "elaina_gh"
     assert profile.email == "primary@example.com"
+    assert profile.email_verified is True
     assert profile.avatar_url == "https://avatars.githubusercontent.com/u/9001"
+
+    def _google_cases_handler(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            body = request.content.decode("utf-8")
+            tok = "tok_ext" if "code=ext" in body else ("tok_hd" if "code=hd" in body else "tok_g")
+            return httpx2.Response(200, json={"access_token": tok, "token_type": "bearer"})
+        if str(request.url) == "https://openidconnect.googleapis.com/v1/userinfo":
+            auth = request.headers.get("authorization", "")
+            if auth == "Bearer tok_ext":
+                return httpx2.Response(
+                    200,
+                    json={"sub": "g-ext", "email": "u@external.org", "email_verified": True},
+                )
+            if auth == "Bearer tok_hd":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "sub": "g-hd",
+                        "email": "u@corp.example",
+                        "email_verified": True,
+                        "hd": "corp.example",
+                    },
+                )
+            return httpx2.Response(
+                200,
+                json={"sub": "g-gmail", "email": "u@gmail.com", "email_verified": True},
+            )
+        return httpx2.Response(404)
+
+    g_ext = await fetch_oauth_profile(
+        provider=OAuthProvider.GOOGLE,
+        credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+        callback_url="http://localhost:8000/api/v1/auth/oauth/google/callback",
+        code="ext",
+        code_verifier="v" * 48,
+        transport=httpx2.MockTransport(_google_cases_handler),
+    )
+    assert g_ext.email == "u@external.org" and g_ext.email_verified is False
+
+    g_hd = await fetch_oauth_profile(
+        provider=OAuthProvider.GOOGLE,
+        credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+        callback_url="http://localhost:8000/api/v1/auth/oauth/google/callback",
+        code="hd",
+        code_verifier="v" * 48,
+        transport=httpx2.MockTransport(_google_cases_handler),
+    )
+    assert g_hd.email == "u@corp.example" and g_hd.email_verified is True
+
+    g_gmail = await fetch_oauth_profile(
+        provider=OAuthProvider.GOOGLE,
+        credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+        callback_url="http://localhost:8000/api/v1/auth/oauth/google/callback",
+        code="gmail",
+        code_verifier="v" * 48,
+        transport=httpx2.MockTransport(_google_cases_handler),
+    )
+    assert g_gmail.email == "u@gmail.com" and g_gmail.email_verified is True
+
+    def _github_emails_502_handler(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url) == "https://github.com/login/oauth/access_token":
+            return httpx2.Response(200, json={"access_token": "gho_502", "token_type": "bearer"})
+        if str(request.url) == "https://api.github.com/user":
+            return httpx2.Response(200, json={"id": 9002, "login": "gh_fail", "email": None})
+        if str(request.url) == "https://api.github.com/user/emails":
+            return httpx2.Response(502, text="bad gateway")
+        return httpx2.Response(404)
+
+    with pytest.raises(BusinessException) as gh_err:
+        await fetch_oauth_profile(
+            provider=OAuthProvider.GITHUB,
+            credentials=OAuthCredentials(client_id="cid", client_secret="sec"),
+            callback_url="http://localhost:8000/api/v1/auth/oauth/github/callback",
+            code="gh-502",
+            code_verifier="v" * 48,
+            transport=httpx2.MockTransport(_github_emails_502_handler),
+        )
+    assert gh_err.value.api_code.code == "AUTH_OAUTH_EXCHANGE_FAILED"
 
     def _timeout_handler(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ReadTimeout("upstream timed out", request=request)
@@ -152,6 +232,7 @@ async def test_oauth_login_pkce_ticket_exchange_replay_and_unbind_invalidation(
         username=None,
         display_name="Elaina",
         avatar_url="https://lh3.googleusercontent.com/a/avatar.png",
+        email_verified=True,
     )
 
     async def _fake_fetch(**_: object) -> OAuthUserProfile:
@@ -228,6 +309,8 @@ async def test_oauth_login_pkce_ticket_exchange_replay_and_unbind_invalidation(
         assert r_ex2.status_code == 200
         ex_data = r_ex2.json()["data"]
         assert ex_data["user"]["username"] == "elaina"
+        assert ex_data["user"]["email"] == "elaina@gmail.com"
+        assert ex_data["user"]["email_verified_at"] is not None
         assert ex_data["refresh_token"] is None
         assert "HttpOnly" in r_ex2.headers.get("set-cookie", "")
         h_user = {"Authorization": f"Bearer {ex_data['access_token']}"}
@@ -341,6 +424,7 @@ async def test_oauth_registration_disabled_and_denied_callback(
 async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
     oauth_app: FastAPI,
     oauth_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
     db_session_factory: async_sessionmaker[AsyncSession],
     redis_client: Redis,
     monkeypatch: pytest.MonkeyPatch,
@@ -354,6 +438,7 @@ async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
         username="dev42",
         display_name="Dev 42",
         avatar_url=None,
+        email_verified=True,
     )
 
     async def _fake_fetch(**_: object) -> OAuthUserProfile:
@@ -361,14 +446,36 @@ async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
 
     monkeypatch.setattr(oauth_service, "fetch_oauth_profile", _fake_fetch)
     try:
-        # 1. 注册用户 A 与用户 B
+        # 1. 邮箱验证注册用户 A 与用户 B
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/email-codes",
+                json={"email": "bind_a@example.com", "purpose": "register"},
+            )
+        ).status_code == 200
         r_a = await oauth_client.post(
             "/api/v1/auth/register",
-            json={"username": "bind_user_a", "password": "Pass@2026!", "token_transport": "body"},
+            json={
+                "email": "bind_a@example.com",
+                "code": mail_sender.latest_code_for("bind_a@example.com"),
+                "password": "Pass@2026!",
+                "token_transport": "body",
+            },
         )
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/email-codes",
+                json={"email": "bind_b@example.com", "purpose": "register"},
+            )
+        ).status_code == 200
         r_b = await oauth_client.post(
             "/api/v1/auth/register",
-            json={"username": "bind_user_b", "password": "Pass@2026!", "token_transport": "body"},
+            json={
+                "email": "bind_b@example.com",
+                "code": mail_sender.latest_code_for("bind_b@example.com"),
+                "password": "Pass@2026!",
+                "token_transport": "body",
+            },
         )
         tok_a = r_a.json()["data"]["access_token"]
         tok_b = r_b.json()["data"]["access_token"]
@@ -510,13 +617,122 @@ async def test_oauth_bind_confirm_session_check_and_concurrent_conflict(
 
         # 5. 禁用账号后无法解绑
         async with db_session_factory() as session:
-            acc_b = await get_user_by_username(session, "bind_user_b")
+            acc_b = await get_user_by_email(session, "bind_b@example.com")
             assert acc_b is not None
             acc_b.status = UserStatus.DISABLED.value
             await session.commit()
         r_unbind_dis = await oauth_client.delete("/api/v1/auth/identities/github", headers=h_b)
         assert r_unbind_dis.status_code == 403
         assert r_unbind_dis.json()["code"] == "AUTH_ACCOUNT_DISABLED"
+    finally:
+        oauth_app.dependency_overrides.clear()
+
+
+async def test_oauth_verified_email_conflict_and_unverified_oauth_email_binding(
+    oauth_app: FastAPI,
+    oauth_client: httpx.AsyncClient,
+    mail_sender: CaptureMailSender,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oauth_app.dependency_overrides[get_auth_settings] = _oauth_auth_settings
+    active_profile: dict[str, OAuthUserProfile] = {}
+
+    async def _fake_fetch(**_: object) -> OAuthUserProfile:
+        return active_profile["current"]
+
+    monkeypatch.setattr(oauth_service, "fetch_oauth_profile", _fake_fetch)
+    try:
+        # 1. 本地先用 conflict@example.com 注册
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/email-codes",
+                json={"email": "conflict@example.com", "purpose": "register"},
+            )
+        ).status_code == 200
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "conflict@example.com",
+                    "code": mail_sender.latest_code_for("conflict@example.com"),
+                    "password": "Pass@2026!",
+                },
+            )
+        ).status_code == 200
+
+        # 2. 新的 Google 登录返回同个已验证邮箱 -> 拒绝自动建号并返回 AUTH_OAUTH_EMAIL_CONFLICT
+        active_profile["current"] = OAuthUserProfile(
+            provider=OAuthProvider.GOOGLE,
+            provider_user_id="g-conflict-1",
+            email="CONFLICT@example.com",
+            username=None,
+            display_name="Conflict",
+            avatar_url=None,
+            email_verified=True,
+        )
+        _, ch_c = _pkce_pair()
+        r_auth_c = await oauth_client.post(
+            "/api/v1/auth/oauth/google/authorize",
+            json={"redirect_uri": "http://localhost:3000/cb", "code_challenge": ch_c},
+        )
+        st_c = parse_qs(urlsplit(r_auth_c.json()["data"]["authorize_url"]).query)["state"][0]
+        r_cb_c = await oauth_client.get(
+            "/api/v1/auth/oauth/google/callback", params={"code": "gc", "state": st_c}
+        )
+        assert r_cb_c.status_code == 302
+        assert parse_qs(urlsplit(r_cb_c.headers["location"]).query)["error"] == [
+            "AUTH_OAUTH_EMAIL_CONFLICT"
+        ]
+
+        # 3. 第三方未验证邮箱建号: email=null 正常建号, 随后无密码账号可直接验证码绑定邮箱
+        active_profile["current"] = OAuthUserProfile(
+            provider=OAuthProvider.GITHUB,
+            provider_user_id="gh-unverified-1",
+            email="unverified@example.com",
+            username="nomailgh",
+            display_name="NoMail",
+            avatar_url=None,
+            email_verified=False,
+        )
+        ver_u, ch_u = _pkce_pair()
+        r_auth_u = await oauth_client.post(
+            "/api/v1/auth/oauth/github/authorize",
+            json={"redirect_uri": "http://localhost:3000/cb", "code_challenge": ch_u},
+        )
+        st_u = parse_qs(urlsplit(r_auth_u.json()["data"]["authorize_url"]).query)["state"][0]
+        r_cb_u = await oauth_client.get(
+            "/api/v1/auth/oauth/github/callback", params={"code": "gu", "state": st_u}
+        )
+        tk_u = parse_qs(urlsplit(r_cb_u.headers["location"]).query)["ticket"][0]
+        r_ex_u = await oauth_client.post(
+            "/api/v1/auth/oauth/exchange",
+            json={"ticket": tk_u, "code_verifier": ver_u, "token_transport": "body"},
+        )
+        assert r_ex_u.status_code == 200
+        user_u = r_ex_u.json()["data"]["user"]
+        assert user_u["email"] is None and user_u["email_verified_at"] is None
+
+        h_u = {"Authorization": f"Bearer {r_ex_u.json()['data']['access_token']}"}
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/email/change-code",
+                headers=h_u,
+                json={"new_email": "verified.now@example.com"},
+            )
+        ).status_code == 200
+        assert (
+            await oauth_client.post(
+                "/api/v1/auth/email/change",
+                headers=h_u,
+                json={
+                    "new_email": "verified.now@example.com",
+                    "code": mail_sender.latest_code_for("verified.now@example.com"),
+                },
+            )
+        ).status_code == 200
+        r_me_u = await oauth_client.get("/api/v1/users/me", headers=h_u)
+        assert r_me_u.json()["data"]["email"] == "verified.now@example.com"
+        assert r_me_u.json()["data"]["email_verified_at"] is not None
     finally:
         oauth_app.dependency_overrides.clear()
 

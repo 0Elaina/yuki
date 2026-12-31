@@ -1,4 +1,3 @@
-import re
 import secrets
 from datetime import UTC, datetime
 from uuid import UUID
@@ -51,21 +50,26 @@ from yuki.modules.auth.service import (
     issue_new_session,
     require_active_session_for_update,
 )
+from yuki.modules.auth.username_gen import (
+    USERNAME_GENERATION_RETRIES,
+    build_base_username,
+    with_random_suffix,
+)
 from yuki.modules.users.constants import (
     DISPLAY_NAME_MAX_LENGTH,
-    USERNAME_MAX_LENGTH,
-    USERNAME_MIN_LENGTH,
+    UQ_USER_ACCOUNTS_LOWER_EMAIL,
+    UQ_USER_ACCOUNTS_LOWER_USERNAME,
     UserApiCode,
     UserStatus,
+    normalize_email,
 )
 from yuki.modules.users.repository import (
     create_user_account,
+    get_user_by_email,
     get_user_by_id,
     get_user_by_id_for_update,
 )
 
-_NON_USERNAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
-_USERNAME_RETRY_LIMIT = 5
 _CONSTRAINT_USER_PROVIDER = "uq_user_identities_user_provider"
 _CONSTRAINT_PROVIDER_UID = "uq_user_identities_provider_uid"
 
@@ -75,22 +79,6 @@ def _require_credentials(provider: OAuthProvider, auth_settings: AuthSettings) -
     if credentials is None:
         raise BusinessException(AuthApiCode.AUTH_OAUTH_PROVIDER_NOT_CONFIGURED)
     return credentials
-
-
-def _build_base_username(profile: OAuthUserProfile) -> str:
-    raw_seed = profile.username
-    if not raw_seed and profile.email and "@" in profile.email:
-        raw_seed = profile.email.split("@", 1)[0]
-    cleaned = _NON_USERNAME_CHARS.sub("", raw_seed or "").strip("._-")
-    if len(cleaned) < USERNAME_MIN_LENGTH:
-        cleaned = f"{profile.provider.value}_user"
-    return cleaned[:USERNAME_MAX_LENGTH]
-
-
-def _with_random_suffix(base: str) -> str:
-    suffix = f"_{secrets.token_hex(3)}"
-    max_prefix = USERNAME_MAX_LENGTH - len(suffix)
-    return f"{base[:max_prefix]}{suffix}"
 
 
 async def start_oauth_login(
@@ -210,18 +198,33 @@ async def _resolve_or_create_oauth_account(
         await session.rollback()
         raise BusinessException(AuthApiCode.AUTH_REGISTRATION_DISABLED)
 
-    base_username = _build_base_username(profile)
-    for attempt in range(_USERNAME_RETRY_LIMIT):
-        candidate_username = base_username if attempt == 0 else _with_random_suffix(base_username)
+    verified_email = (
+        normalize_email(profile.email) if profile.email and profile.email_verified else None
+    )
+    if verified_email is not None:
+        email_owner = await get_user_by_email(session, verified_email)
+        if email_owner is not None:
+            await session.rollback()
+            raise BusinessException(AuthApiCode.AUTH_OAUTH_EMAIL_CONFLICT)
+
+    base_username = build_base_username(
+        preferred=profile.username,
+        email=profile.email,
+        fallback_prefix=profile.provider.value,
+    )
+    for attempt in range(USERNAME_GENERATION_RETRIES):
+        candidate_username = base_username if attempt == 0 else with_random_suffix(base_username)
         display_name = (profile.display_name or candidate_username).strip()[
             :DISPLAY_NAME_MAX_LENGTH
         ]
+        now = datetime.now(UTC)
         try:
             account = await create_user_account(
                 session,
                 username=candidate_username,
                 display_name=display_name or candidate_username,
-                email=profile.email,
+                email=verified_email,
+                email_verified_at=now if verified_email is not None else None,
                 avatar_url=profile.avatar_url,
                 password_hash=None,
                 account_type=AccountType.USER,
@@ -240,7 +243,7 @@ async def _resolve_or_create_oauth_account(
             identity_id = created_identity.id
             await session.commit()
             return user_id, identity_id
-        except IntegrityError:
+        except IntegrityError as exc:
             await session.rollback()
             raced = await get_identity_by_provider_uid(
                 session, provider=profile.provider, provider_user_id=profile.provider_user_id
@@ -256,6 +259,12 @@ async def _resolve_or_create_oauth_account(
                 if account_status != UserStatus.ACTIVE.value:
                     raise BusinessException(AuthApiCode.AUTH_ACCOUNT_DISABLED) from None
                 return user_id, identity_id
+            err_text = str(exc.orig or exc)
+            if UQ_USER_ACCOUNTS_LOWER_EMAIL in err_text:
+                raise BusinessException(AuthApiCode.AUTH_OAUTH_EMAIL_CONFLICT, cause=exc) from exc
+            if UQ_USER_ACCOUNTS_LOWER_USERNAME in err_text:
+                continue
+            raise
 
     raise BusinessException(AuthApiCode.AUTH_OAUTH_EXCHANGE_FAILED)
 

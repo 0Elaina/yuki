@@ -24,17 +24,19 @@
 
 ### 登录与注册方式
 
-- **用户名密码注册与登录**：
-  - 用户名（3-32 位）与密码（8-128 位）均仅允许英文字母、数字与常见半角可见符号（不含空白与非 ASCII）；用户名保留展示大小写但按 `LOWER(username)` 全局唯一，密码经 Argon2 哈希存储
-  - 注册成功后直接创建会话并返回令牌；暂不接入邮件服务，邮箱为可选字段、不设唯一约束、不用于登录，也不执行邮件验证与自助邮件找回密码
-  - 忘记密码场景由管理员在后台协助重置；首位 `admin` 账号通过命令行 `python -m yuki.cli create-admin` 幂等初始化，不暴露公网引导接口
+- **邮箱验证码注册、双标识登录与自助找回密码**：
+  - 公开注册统一采用「邮箱 + 6 位数字邮箱验证码 + 密码」流程（验证码存于 Redis，仅存加盐摘要，默认 10 分钟有效、60 秒冷却、单码最多输错 5 次即作废）；注册成功后由后端从邮箱前缀自动清洗生成全局唯一的 ASCII 用户名（`LOWER(username)` 唯一，仅允许字母、数字与 `_.-+`，不含 `@` 与空白，与邮箱命名空间彻底隔离），同时写入 `email_verified_at` 并直接创建会话返回令牌；公共邮件底座支持标准 `smtp`（`aiosmtplib`）、`resend` HTTP API 及开发态 `console`（生产环境禁用 `console`）
+  - 登录接口接收 `identifier` + `password`，含 `@` 时仅匹配已验证邮箱（`email_verified_at` 非空），否则匹配用户名（均忽略大小写）；密码（8-128 位）仅允许英文字母、数字与常见半角可见符号（不含空白与非 ASCII），经 Argon2 哈希存储
+  - 支持通过已验证邮箱验证码自助重置密码（发码接口对不存在、未验证或禁用邮箱统一返回成功并保留冷却，命中活跃已验证账号时绑定目标 `user_id` 并通过响应后后台任务异步投递，既防响应耗时差又防止邮箱转移后跨账号重置；重置成功后在账号行锁内复核账号与邮箱归属、更新密码并撤销该账号全部活动会话）
+  - 首位 `admin` 账号通过命令行 `python -m yuki.cli create-admin` 幂等初始化（`--username`、`--password` 支持传参或省略后交互式输入，`--email` 可选且传入时查重并标记已验证），不暴露公网引导接口，日常可用短用户名或已验证邮箱登录
 - **Google / GitHub OAuth**：
   - 提供公开平台发现接口（按实际配置返回已启用平台）；登录与手动绑定统一通过 `POST` 接口传入客户端 S256 PKCE `code_challenge` 并返回带上游 PKCE 的 `authorize_url`（避免 URL 携带访问令牌，同时防止 Android Scheme / 桌面 Loopback 回调被截获），`redirect_uri` 严格校验 Web 来源白名单、Android 自定义 Scheme 及 RFC 8252 桌面 Loopback（`127.0.0.1` / `[::1]` 端口 `1024-65535`）
-  - 回调在数据库事务外换取第三方资料（GitHub 私有邮箱按需补充读取 `/user/emails` 主邮箱作展示记录，失败静默降级），严格按 `(provider, provider_user_id)` 精确匹配 `user_identities`，不按未验证邮箱自动合并已有账号
-  - 首次通过未绑定过的 OAuth 登录时受注册开关约束（关闭注册时拒绝自动建号，已绑定老用户不受影响）；允许注册时自动创建 `user_accounts` 主账号、清洗生成唯一 ASCII 用户名并建立身份关联，随后签发 60 秒 Redis 一次性 `ticket`（绑定 `identity_id` 与客户端 `code_challenge`），端上持 `code_verifier` 换票时在行锁内复检身份绑定仍有效再签发会话
-- **多登录方式管理**：
+  - 回调在数据库事务外换取第三方资料并校验第三方邮箱可信度（Google 仅自动信任 `email_verified=true` 且属 `@gmail.com` / `@googlemail.com` 或带 Workspace `hd` 托管域的邮箱，非托管外部邮箱仅记入 `user_identities` 供参考；GitHub 统一查询 `/user/emails` 取 `primary=true` 且 `verified=true` 的主邮箱，接口通信或状态异常直接返回 `AUTH_OAUTH_EXCHANGE_FAILED` 保留重试机会），严格按 `(provider, provider_user_id)` 精确匹配 `user_identities`，不自动合并已有账号
+  - 首次通过未绑定过的 OAuth 登录时受注册开关约束（关闭注册时拒绝自动建号，已绑定老用户不受影响）；若第三方返回了已验证邮箱且已被站内账号占用，则拒绝自动建号并重定向返回 `AUTH_OAUTH_EMAIL_CONFLICT`，引导原账号登录后手动绑定；未冲突时自动创建 `user_accounts` 主账号（已验证邮箱一并写入 `email_verified_at`，无已验证邮箱则以 `email=null` 建号）、清洗生成唯一 ASCII 用户名并建立身份关联，随后签发 60 秒 Redis 一次性 `ticket`（绑定 `identity_id` 与客户端 `code_challenge`），端上持 `code_verifier` 换票时在行锁内复检身份绑定仍有效再签发会话
+- **多登录方式与邮箱管理**：
   - 已登录用户可在账号设置中查询已绑定列表、手动绑定或解绑 Google / GitHub 身份，或为纯 OAuth 账号补充设置密码；绑定回调仅签发独立命名空间的 60 秒一次性 `bind_ticket`，须由发起端携带原账号 `Bearer` 凭据与客户端 `code_verifier` 调确认接口（复检原用户、原会话仍有效且无冲突）方才写库，防止跨浏览器授权接管账号
-  - 解绑校验底线：行锁主账号核验活跃态且至少保留一种可用登录方式（已设置密码或至少保留一个 OAuth 绑定），禁止并发解绑导致丢失最后一种凭据
+  - 个人资料接口 `PATCH /users/me` 仅允许修改 `display_name` 与 `avatar_url`，不允许无验证直接修改邮箱；绑定或更换邮箱须通过登录态发码与确认换绑接口完成（已设密码账号需验证当前密码，在账号与会话行锁内核验后更新 `email` 与 `email_verified_at` 并撤销其他设备会话）
+  - 解绑校验底线：行锁主账号与当前会话，核验活跃态且至少保留一种可用登录方式（已设置密码或至少保留一个当前启用平台的 OAuth 绑定），禁止并发解绑导致丢失最后一种凭据
 
 ### 会话与令牌规则
 

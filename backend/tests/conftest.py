@@ -1,5 +1,6 @@
 import math
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 
@@ -17,11 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from yuki.core.config import AppEnv, Settings
 from yuki.core.database import Base, create_engine, create_session_factory
+from yuki.core.mail import EmailMessage, MailDeliveryError
 from yuki.core.rate_limit import RateLimitDecision
 from yuki.core.redis import create_redis_client
 from yuki.main import create_app
 from yuki.modules.auth import models as _auth_models  # noqa: F401
 from yuki.modules.users import models as _users_models  # noqa: F401
+
+_CODE_RE = re.compile(r"\b(\d{6})\b")
 
 
 class MemoryRateLimiter:
@@ -47,6 +51,29 @@ class MemoryRateLimiter:
         return RateLimitDecision(allowed=False, retry_after=retry_after)
 
 
+class CaptureMailSender:
+    """测试期内存邮件捕获器(支持按需模拟通道投递故障)"""
+
+    def __init__(self) -> None:
+        self.messages: list[EmailMessage] = []
+        self.fail_next: bool = False
+
+    async def send(self, message: EmailMessage) -> None:
+        if self.fail_next:
+            self.fail_next = False
+            raise MailDeliveryError("simulated mail delivery error")
+        self.messages.append(message)
+
+    def latest_code_for(self, email: str) -> str:
+        target = email.strip().lower()
+        for msg in reversed(self.messages):
+            if msg.to.strip().lower() == target:
+                matched = _CODE_RE.search(msg.text_body)
+                if matched:
+                    return matched.group(1)
+        raise AssertionError(f"未找到发送给 {email} 的 6 位验证码邮件")
+
+
 def _resolve_test_db_url() -> str | None:
     return os.environ.get("TEST_DATABASE_URL")
 
@@ -56,6 +83,11 @@ def _resolve_test_redis_url() -> str | None:
 
 
 _TEST_REDIS_PREFIX = "yuki_test:"
+
+
+@pytest.fixture
+def mail_sender() -> CaptureMailSender:
+    return CaptureMailSender()
 
 
 @pytest.fixture
@@ -94,35 +126,6 @@ def db_session_factory(db_engine: AsyncEngine) -> async_sessionmaker[AsyncSessio
 
 
 @pytest.fixture
-def pg_app(
-    db_engine: AsyncEngine,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> FastAPI:
-    url = _resolve_test_db_url()
-    assert url is not None
-    settings = Settings(
-        app_env=AppEnv.TESTING,
-        log_to_file=False,
-        database_url=url,
-        jwt_secret_key=SecretStr("integration-test-jwt-secret-key-0123456789"),
-    )
-    app = create_app(settings)
-    app.state.db_engine = db_engine
-    app.state.session_factory = db_session_factory
-    app.state.rate_limiter = MemoryRateLimiter()
-    return app
-
-
-@pytest.fixture
-async def pg_client(pg_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=pg_app),
-        base_url="http://test",
-    ) as client:
-        yield client
-
-
-@pytest.fixture
 async def redis_client() -> AsyncIterator[Redis]:
     url = _resolve_test_redis_url()
     if not url:
@@ -144,11 +147,12 @@ async def redis_client() -> AsyncIterator[Redis]:
         await client.aclose()
 
 
-@pytest.fixture
-def oauth_app(
+def _build_integration_app(
+    *,
     db_engine: AsyncEngine,
     db_session_factory: async_sessionmaker[AsyncSession],
     redis_client: Redis,
+    mail_sender: CaptureMailSender,
 ) -> FastAPI:
     db_url = _resolve_test_db_url()
     redis_url = _resolve_test_redis_url()
@@ -166,7 +170,47 @@ def oauth_app(
     app.state.session_factory = db_session_factory
     app.state.redis = redis_client
     app.state.rate_limiter = MemoryRateLimiter()
+    app.state.mail_sender = mail_sender
     return app
+
+
+@pytest.fixture
+def pg_app(
+    db_engine: AsyncEngine,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+    mail_sender: CaptureMailSender,
+) -> FastAPI:
+    return _build_integration_app(
+        db_engine=db_engine,
+        db_session_factory=db_session_factory,
+        redis_client=redis_client,
+        mail_sender=mail_sender,
+    )
+
+
+@pytest.fixture
+async def pg_client(pg_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=pg_app),
+        base_url="http://test",
+    ) as client:
+        yield client
+
+
+@pytest.fixture
+def oauth_app(
+    db_engine: AsyncEngine,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    redis_client: Redis,
+    mail_sender: CaptureMailSender,
+) -> FastAPI:
+    return _build_integration_app(
+        db_engine=db_engine,
+        db_session_factory=db_session_factory,
+        redis_client=redis_client,
+        mail_sender=mail_sender,
+    )
 
 
 @pytest.fixture

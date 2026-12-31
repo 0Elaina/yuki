@@ -30,6 +30,14 @@ class AppEnv(StrEnum):
     PRODUCTION = "production"
 
 
+class MailProvider(StrEnum):
+    """邮件发送通道"""
+
+    CONSOLE = "console"
+    SMTP = "smtp"
+    RESEND = "resend"
+
+
 class Settings(BaseSettings):
     """后端全局基础设施与安全配置(业务模块专属配置在各模块内独立声明 BaseSettings)"""
 
@@ -76,6 +84,20 @@ class Settings(BaseSettings):
     # BYOK 静态加密主密钥(与 JWT 密钥严格隔离)
     byok_encryption_key: SecretStr = SecretStr("")
 
+    # 邮件发送(开发态默认 console 打印日志; 生产环境强制 smtp 或 resend)
+    mail_provider: MailProvider = MailProvider.CONSOLE
+    mail_from_email: str = "noreply@yuki.local"
+    mail_from_name: str = "Yuki"
+    mail_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str = ""
+    smtp_password: SecretStr = SecretStr("")
+    smtp_use_tls: bool = False
+    smtp_start_tls: bool = True
+    resend_api_key: SecretStr = SecretStr("")
+    resend_api_base_url: str = "https://api.resend.com"
+
     # RustFS(S3 兼容对象存储, 区分内网端点与客户端预签名端点)
     s3_endpoint_url: str = "http://localhost:9000"
     s3_public_endpoint_url: str = "http://localhost:9000"
@@ -105,12 +127,29 @@ class Settings(BaseSettings):
     def validate_production_security(self) -> Self:
         if self.cookie_samesite == "none" and not self.cookie_secure:
             raise ValueError("COOKIE_SAMESITE=none 时必须启用 COOKIE_SECURE=true")
+
+        from_email = self.mail_from_email.strip()
+        if self.mail_provider is MailProvider.SMTP:
+            if self.smtp_use_tls and self.smtp_start_tls:
+                raise ValueError("SMTP_USE_TLS 与 SMTP_START_TLS 不能同时为 true")
+            if not self.smtp_host.strip():
+                raise ValueError("MAIL_PROVIDER=smtp 时必须配置 SMTP_HOST")
+            if "@" not in from_email:
+                raise ValueError("MAIL_PROVIDER=smtp 时必须配置有效的 MAIL_FROM_EMAIL")
+        elif self.mail_provider is MailProvider.RESEND:
+            if not self.resend_api_key.get_secret_value().strip():
+                raise ValueError("MAIL_PROVIDER=resend 时必须配置 RESEND_API_KEY")
+            if "@" not in from_email:
+                raise ValueError("MAIL_PROVIDER=resend 时必须配置有效的 MAIL_FROM_EMAIL")
+
         if self.is_production:
             jwt_secret = self.jwt_secret_key.get_secret_value().strip()
             if jwt_secret in _FORBIDDEN_PROD_JWT_SECRETS or len(jwt_secret.encode("utf-8")) < 32:
                 raise ValueError("生产环境必须配置至少 32 字节的非占位 JWT_SECRET_KEY")
             if not self.cookie_secure:
                 raise ValueError("生产环境必须启用 COOKIE_SECURE=true")
+            if self.mail_provider is MailProvider.CONSOLE:
+                raise ValueError("生产环境禁止使用 MAIL_PROVIDER=console, 请配置 smtp 或 resend")
         return self
 
 
